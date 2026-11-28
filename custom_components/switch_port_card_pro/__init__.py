@@ -11,7 +11,7 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -30,6 +30,7 @@ from .const import (
 )
 from .sensor import SwitchPortCoordinator
 from .snmp_helper import (
+    async_snmp_reachable,
     discover_physical_ports,
 )
 
@@ -208,6 +209,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The config flow stores the SNMP port in data; options never held it.
     snmp_port = entry.options.get(CONF_SNMP_PORT, entry.data.get(CONF_SNMP_PORT, DEFAULT_SNMP_PORT))
     mp_model = SNMP_VERSION_TO_MP_MODEL.get(snmp_version, 1)
+
+    # A switch that does not answer would hold up Home Assistant's startup for
+    # ~105 s of discovery and first-poll timeouts, and then load with every port
+    # off and never be set up properly. Check quickly instead: if it is silent,
+    # Home Assistant carries on and retries this setup in the background.
+    if not await async_snmp_reachable(hass, host, community, snmp_port, mp_model):
+        raise ConfigEntryNotReady(f"No SNMP response from {host}:{snmp_port}")
 
     # === PORT DISCOVERY WITH SMART FALLBACK ===
     detected = None
