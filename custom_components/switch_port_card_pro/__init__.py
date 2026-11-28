@@ -194,6 +194,35 @@ def _migrate_host_ids(hass: HomeAssistant, entry: ConfigEntry, host: str) -> Non
             _LOGGER.warning("Could not move device %s to host %s: %s", device.id, host, err)
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate old config entries."""
+    if entry.version > 1:
+        return False  # created by a newer version of the integration
+
+    if entry.minor_version < 2:
+        # Up to 1.0.5 the SNMP port stored by the config flow was ignored and
+        # 161 was always used; since then the stored port is used. The add form
+        # left the field empty, so older entries may hold any value: keep them
+        # on the port they actually worked with. Port changes from here on go
+        # through Reconfigure.
+        old_port = entry.data.get(CONF_SNMP_PORT)
+        options = {k: v for k, v in entry.options.items() if k != CONF_SNMP_PORT}
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_SNMP_PORT: DEFAULT_SNMP_PORT},
+            options=options,
+            minor_version=2,
+        )
+        if old_port not in (None, DEFAULT_SNMP_PORT):
+            _LOGGER.info(
+                "%s: SNMP port set to %s (stored value %s was ignored up to "
+                "1.0.5); use Reconfigure if this switch needs another port",
+                entry.title, DEFAULT_SNMP_PORT, old_port,
+            )
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Switch Port Card Pro from a config entry."""
     if DOMAIN not in hass.data:

@@ -44,6 +44,8 @@ class SwitchPortCardProConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Config flow for Switch Port Card Pro."""
 
     VERSION = 1
+    # 2: the stored SNMP port is used (see async_migrate_entry in __init__.py)
+    MINOR_VERSION = 2
 
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
