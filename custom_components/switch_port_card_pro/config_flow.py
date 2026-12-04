@@ -232,7 +232,7 @@ class SwitchPortCardProOptionsFlow(config_entries.OptionsFlow):
                 return self.async_abort(reason="Error storing input")            
 
         # Prepare for schema generation
-        ports_dict = {str(i): str(i) for i in range(1, 65)}
+        ports_dict = {str(i): str(i) for i in range(1, 100)}
         current_ports = [str(p) for p in current.get(CONF_PORTS, DEFAULT_PORTS)]
 
         # --- Options Schema ---
