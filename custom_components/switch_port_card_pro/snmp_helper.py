@@ -24,6 +24,7 @@ from .const import (
     CONF_OID_IFSPEED,
     CONF_OID_IFTYPE,
     CONF_OID_SYSDESCR,
+    CONF_OID_SYSUPTIME,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -158,6 +159,45 @@ async def async_snmp_get(
     except Exception as exc:  # noqa: BLE001 - pysnmp raises many types; report as no value
         _LOGGER.debug("SNMP GET exception on %s (oid=%s): %s", host, oid, exc)
         return None
+
+
+async def async_snmp_reachable(
+    hass,
+    host: str,
+    community: str,
+    snmp_port: int,
+    mp_model: int = 1,
+    oid: str = CONF_OID_SYSUPTIME,
+    timeout: int = 3,
+    retries: int = 2,
+) -> bool:
+    """Return True if the agent answers at all, False if it stays silent.
+
+    Any SNMP response counts, an error status included (e.g. an SNMP view that
+    hides sysUpTime): only a timeout or a send failure means unreachable. A
+    wrong community also times out, as agents drop those requests.
+    """
+    engine = await _ensure_engine(hass)
+    try:
+        transport = await UdpTransportTarget.create((host, snmp_port))
+        transport.timeout = timeout
+        transport.retries = retries
+        error_indication, _status, _index, _binds = await get_cmd(
+            engine,
+            CommunityData(community, mpModel=mp_model),
+            transport,
+            ContextData(),
+            ObjectType(ObjectIdentity(oid)),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - pysnmp raises many types; treat as unreachable
+        _LOGGER.debug("SNMP probe of %s:%s failed: %s", host, snmp_port, exc)
+        return False
+    if error_indication:
+        _LOGGER.debug("SNMP probe of %s:%s: %s", host, snmp_port, error_indication)
+        return False
+    return True
 
 
 async def async_snmp_walk(

@@ -11,7 +11,7 @@ from datetime import timedelta
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
@@ -30,6 +30,7 @@ from .const import (
 )
 from .sensor import SwitchPortCoordinator
 from .snmp_helper import (
+    async_snmp_reachable,
     discover_physical_ports,
 )
 
@@ -193,6 +194,35 @@ def _migrate_host_ids(hass: HomeAssistant, entry: ConfigEntry, host: str) -> Non
             _LOGGER.warning("Could not move device %s to host %s: %s", device.id, host, err)
 
 
+async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Migrate old config entries."""
+    if entry.version > 1:
+        return False  # created by a newer version of the integration
+
+    if entry.minor_version < 2:
+        # Up to 1.0.5 the SNMP port stored by the config flow was ignored and
+        # 161 was always used; since then the stored port is used. The add form
+        # left the field empty, so older entries may hold any value: keep them
+        # on the port they actually worked with. Port changes from here on go
+        # through Reconfigure.
+        old_port = entry.data.get(CONF_SNMP_PORT)
+        options = {k: v for k, v in entry.options.items() if k != CONF_SNMP_PORT}
+        hass.config_entries.async_update_entry(
+            entry,
+            data={**entry.data, CONF_SNMP_PORT: DEFAULT_SNMP_PORT},
+            options=options,
+            minor_version=2,
+        )
+        if old_port not in (None, DEFAULT_SNMP_PORT):
+            _LOGGER.info(
+                "%s: SNMP port set to %s (stored value %s was ignored up to "
+                "1.0.5); use Reconfigure if this switch needs another port",
+                entry.title, DEFAULT_SNMP_PORT, old_port,
+            )
+
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up Switch Port Card Pro from a config entry."""
     if DOMAIN not in hass.data:
@@ -208,6 +238,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # The config flow stores the SNMP port in data; options never held it.
     snmp_port = entry.options.get(CONF_SNMP_PORT, entry.data.get(CONF_SNMP_PORT, DEFAULT_SNMP_PORT))
     mp_model = SNMP_VERSION_TO_MP_MODEL.get(snmp_version, 1)
+
+    # A switch that does not answer would hold up Home Assistant's startup for
+    # ~105 s of discovery and first-poll timeouts, and then load with every port
+    # off and never be set up properly. Check quickly instead: if it is silent,
+    # Home Assistant carries on and retries this setup in the background.
+    if not await async_snmp_reachable(hass, host, community, snmp_port, mp_model):
+        raise ConfigEntryNotReady(f"No SNMP response from {host}:{snmp_port}")
 
     # === PORT DISCOVERY WITH SMART FALLBACK ===
     detected = None
