@@ -6,7 +6,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import timedelta
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -37,7 +37,9 @@ from .const import (
 )
 from .snmp_helper import (
     async_snmp_bulk,
+    async_snmp_reachable,
     async_snmp_walk,
+    bulk_walk_cmd,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -58,6 +60,19 @@ _IFSPEED_MAX = 4294967295
 # Link speeds rarely change; re-read ifHighSpeed at most this often (seconds)
 # unless the set of ports that need it changes.
 _HIGH_SPEED_REFRESH = 3600
+
+# Traffic counters. The defaults (ifInOctets/ifOutOctets) are 32-bit and wrap
+# every 4.29 GB - about every 34 s on a busy 1G port. Switches that have the
+# 64-bit ifXTable counters are read from those instead (not possible on SNMPv1,
+# which has no Counter64 type).
+_IF_IN_OCTETS = "1.3.6.1.2.1.2.2.1.10"
+_IF_OUT_OCTETS = "1.3.6.1.2.1.2.2.1.16"
+_IF_HC_IN_OCTETS = "1.3.6.1.2.1.31.1.1.1.6"
+_IF_HC_OUT_OCTETS = "1.3.6.1.2.1.31.1.1.1.10"
+_COUNTER32_MOD = 2**32
+# A rate above twice the port's speed (and above 20 Gbit/s) is a counter
+# glitch, not traffic.
+_MIN_RATE_CAP_BPS = 20_000_000_000
 
 
 def _oid_is(oid: str, base: str) -> bool:
@@ -128,7 +143,14 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         self.mp_model = SNMP_VERSION_TO_MP_MODEL.get(snmp_version, 1)
         self.port_mapping = {}
         self.update_seconds = update_seconds
-        self._last_total_bytes = 0
+        self.manufacturer = "Unknown"
+        # Traffic rate state: previous counters per ifIndex and when they were read.
+        self._prev_counters: dict[int, tuple[int, int]] = {}
+        self._prev_sample: float | None = None
+        self._prev_uptime: int | None = None
+        # None until decided: are the 64-bit counters used / is GETBULK usable?
+        self._use_hc: bool | None = None
+        self._bulk: bool | None = None
         # None until we know whether the switch serves ifHighSpeed (ifXTable);
         # old switches don't, and are then not asked again.
         self._high_speed_supported: bool | None = None
@@ -231,6 +253,141 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         # A failed re-read keeps the last values; it is retried next poll.
         return self._high_speed
 
+    async def _walk(self, oid: str, bulk: bool) -> dict[str, str]:
+        return await async_snmp_walk(
+            self.hass, self.host, self.community, self.snmp_port, oid,
+            mp_model=self.mp_model, bulk=bulk,
+        )
+
+    async def _walk_tables(self, oids: dict[str, str], bulk: bool) -> dict[str, dict[str, str]]:
+        """Walk every configured table at once. Returns {key: {oid: value}}."""
+        keys = [key for key, oid in oids.items() if oid]
+        results = await asyncio.gather(
+            *(self._walk(oids[key], bulk) for key in keys), return_exceptions=True
+        )
+        walk_map: dict[str, dict[str, str]] = {}
+        for key, result in zip(keys, results):
+            if isinstance(result, Exception):
+                _LOGGER.error("SNMP walk failed for %s: %s", key, result)
+                walk_map[key] = {}
+            else:
+                walk_map[key] = result or {}
+        return walk_map
+
+    async def _async_read_tables(self, oids: dict[str, str]) -> dict[str, dict[str, str]]:
+        """Read the port tables; raise UpdateFailed if the switch is silent.
+
+        SNMPv2c switches are read with GETBULK (a dozen requests instead of one
+        per row). The first time, the result is checked against a plain GETNEXT
+        walk; an agent that mishandles GETBULK is read the old way from then on.
+        """
+        use_bulk = self.mp_model == 1 and self._bulk is not False and bulk_walk_cmd is not None
+        walk_map = await self._walk_tables(oids, use_bulk)
+        answered = any(walk_map.values())
+        reachable_checked = False
+
+        if use_bulk and self._bulk is None:
+            if answered:
+                # One classic read of every table (what each poll used to cost):
+                # GETBULK is only trusted if it returned exactly the same rows.
+                reference = await self._walk_tables(oids, False)
+                differing = [
+                    key for key in walk_map if walk_map[key].keys() != reference[key].keys()
+                ]
+                if not any(reference.values()):
+                    pass  # the comparison itself failed; try again next poll
+                elif not differing:
+                    self._bulk = True
+                else:
+                    self._bulk = False
+                    _LOGGER.info(
+                        "%s: GETBULK and GETNEXT return different rows for %s; using GETNEXT",
+                        self.host, ", ".join(differing),
+                    )
+                    walk_map = reference
+            else:
+                # Nothing at all: either the switch is down or it ignores GETBULK.
+                if not await self._async_reachable():
+                    raise UpdateFailed(f"No SNMP response from {self.host}:{self.snmp_port}")
+                reachable_checked = True
+                walk_map = await self._walk_tables(oids, False)
+                if any(walk_map.values()):
+                    self._bulk = False
+                    _LOGGER.info("%s does not answer GETBULK; using GETNEXT", self.host)
+            answered = any(walk_map.values())
+
+        if not answered and not reachable_checked and not await self._async_reachable():
+            raise UpdateFailed(f"No SNMP response from {self.host}:{self.snmp_port}")
+        return walk_map
+
+    async def _async_reachable(self) -> bool:
+        return await async_snmp_reachable(
+            self.hass, self.host, self.community, self.snmp_port, self.mp_model
+        )
+
+    def _hc_counters_usable(
+        self,
+        if_indexes: list[int],
+        rx32: dict[int, int],
+        tx32: dict[int, int],
+        hc_rx: dict[int, int],
+        hc_tx: dict[int, int],
+    ) -> bool:
+        """Return True if the 64-bit counters cover the ports and really count.
+
+        Some agents list the ifXTable counters but leave them at 0; those keep
+        the 32-bit counters.
+        """
+        covered = False
+        for low, high in ((rx32, hc_rx), (tx32, hc_tx)):
+            for idx in if_indexes:
+                if idx not in low:
+                    continue
+                if idx not in high or (low[idx] > 0 and high[idx] <= 0):
+                    return False
+                covered = True
+        return covered
+
+    def _compute_rates(
+        self,
+        sample: float,
+        counters: dict[int, tuple[int, int]],
+        speeds: dict[int, int],
+        uptime: int | None,
+    ) -> dict[int, tuple[int, int]]:
+        """Return {ifIndex: (rx_bps, tx_bps)} since the previous poll.
+
+        Each port's counters are compared on their own, so one port's 32-bit
+        counter wrapping does not disturb the others or the total.
+        """
+        prev, prev_sample, prev_uptime = self._prev_counters, self._prev_sample, self._prev_uptime
+        self._prev_counters, self._prev_sample = counters, sample
+        if uptime is not None:
+            self._prev_uptime = uptime
+
+        if not prev or prev_sample is None or sample <= prev_sample:
+            return {}
+        if uptime is not None and prev_uptime is not None and uptime < prev_uptime:
+            return {}  # the switch restarted: its counters started again from 0
+        elapsed = sample - prev_sample
+
+        def rate(old: int, new: int, cap: float) -> int:
+            delta = new - old
+            if delta < 0:
+                if self._use_hc or old >= _COUNTER32_MOD or new >= _COUNTER32_MOD:
+                    return 0  # a 64-bit counter went backwards: it was reset
+                delta += _COUNTER32_MOD  # a 32-bit counter wrapped
+            bps = delta * 8 / elapsed
+            return int(bps) if bps <= cap else 0
+
+        rates: dict[int, tuple[int, int]] = {}
+        for idx, (rx, tx) in counters.items():
+            if idx not in prev:
+                continue
+            cap = max(2 * speeds.get(idx, 0), _MIN_RATE_CAP_BPS)
+            rates[idx] = (rate(prev[idx][0], rx, cap), rate(prev[idx][1], tx, cap))
+        return rates
+
     async def _memory_percent(self, used_raw: Any) -> Any:
         """Turn a Cisco 'memory used' value into a percentage using the matching 'free' OID."""
         oid = (self.system_oids.get("memory") or "").strip()
@@ -251,170 +408,200 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
 
     async def _async_update_data(self) -> SwitchPortData:
         try:
-
-            if not self.port_mapping:
-                # Fallback if detection somehow failed in __init__
-                self.port_mapping = {
-                    p: {"if_index": p, "name": f"Port {p}", "is_sfp": False, "is_copper": True}
-                    for p in self.ports
-                }   
-            # === PORT WALKS ===
-            oids_to_walk = ["rx", "tx", "status", "speed", "name", "poe_power", "poe_status","port_custom"]
-            if self.include_vlans and self.base_oids.get("vlan"):
-                oids_to_walk.append("vlan")
-
-            tasks = [
-                async_snmp_walk(self.hass, self.host, self.community, self.snmp_port, self.base_oids[k], mp_model=self.mp_model)
-                for k in oids_to_walk if self.base_oids.get(k)
-            ]
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-
-            walk_map: dict[str, dict[str, str]] = {}
-            for key, result in zip([k for k in oids_to_walk if self.base_oids.get(k)], results):
-                if isinstance(result, Exception):
-                    _LOGGER.error("SNMP walk failed for %s: %s", key, result)
-                    walk_map[key] = {}
-                elif not result:
-               #     _LOGGER.warning("SNMP walk empty for %s → using defaults", key) # surpress unneeded log
-                    walk_map[key] = {}
-                else:
-                    walk_map[key] = result
-
-            def parse(raw: dict[str, str], int_val: bool = True) -> dict[int, Any]:
-                out = {}
-                for oid, val in raw.items():
-                    try:
-                        idx = int(oid.split(".")[-1])
-                        out[idx] = int(val) if int_val else val
-                    except (ValueError, IndexError):
-                        continue
-                return out
-
-            rx = parse(walk_map.get("rx", {}))
-            tx = parse(walk_map.get("tx", {}))
-            status = parse(walk_map.get("status", {}))
-            speed = parse(walk_map.get("speed", {}))
-            name = parse(walk_map.get("name", {}), int_val=False)
-            vlan = parse(walk_map.get("vlan", {}))
-            poe_power = self._parse_poe(walk_map.get("poe_power", {}))
-            poe_status = self._parse_poe(walk_map.get("poe_status", {}))
-            port_custom = parse(walk_map.get("port_custom", {}))
-
-            speed_oid = (self.base_oids.get("speed") or "").strip().strip(".")
-            speed_is_ifspeed = _oid_is(speed_oid, CONF_OID_IFSPEED)
-            speed_is_mbps = _oid_is(speed_oid, CONF_OID_IFHIGHSPEED)
-            high_speed = await self._async_high_speed_fallback(speed_is_ifspeed, speed, status)
-
-            ports_data: dict[str, dict[str, Any]] = {}
-            total_rx = total_tx = total_poe_mw = 0
-
-            for port in self.ports:
-                p = str(port)
-                port_info = self.port_mapping.get(port) or {}
-                if_index = port_info.get("if_index", port)  # fallback to port number if no mapping
-
-                ports_data[p] = {
-                    "status": "off",
-                    "speed": 0,
-                    "rx": 0,
-                    "tx": 0,
-                    "name": f"Port {port}",
-                    "vlan": None,
-                    "poe_power": 0,
-                    "poe_status": 0,
-                    "port_custom": 0,
-                }
-
-                # All per-port tables are keyed by the discovered SNMP ifIndex.
-                if (
-                    any(if_index in table for table in (status, speed, rx, tx))
-                    or if_index in poe_power
-                    or if_index in poe_status
-                ):
-                    HighLowSpeed = speed.get(if_index, 0)
-                    if speed_is_mbps:
-                        HighLowSpeed = HighLowSpeed * 1000000  # ifHighSpeed is in Mbps
-                    elif (
-                        speed_is_ifspeed
-                        and HighLowSpeed in (0, _IFSPEED_MAX)
-                        and high_speed.get(if_index, 0) > 0
-                    ):
-                        HighLowSpeed = high_speed[if_index] * 1000000
-                    elif HighLowSpeed < 100000: # check if we use the 32 or 64 bit variant
-                        HighLowSpeed = HighLowSpeed * 1000000 # convert to bps
-                    ports_data[p].update({
-                        "status": "on" if status.get(if_index, 2) == 1 else "off",
-                        "speed": HighLowSpeed,
-                        "rx": rx.get(if_index, 0),
-                        "tx": tx.get(if_index, 0),
-                        "name": name.get(if_index, f"Port {port}"),
-                        "vlan": vlan.get(if_index),
-                        "poe_power": poe_power.get(if_index, 0),
-                        "poe_status": poe_status.get(if_index, 0),
-                        "port_custom": port_custom.get(if_index, 0),
-                    })
-
-                total_rx += rx.get(if_index, 0)
-                total_tx += tx.get(if_index, 0)
-                total_poe_mw += poe_power.get(if_index, 0)
-
-            # compute current totals (these are lifetime counters) in bytes
-            current_total_bytes = total_rx + total_tx
-            # compute delta from last poll
-            delta_total = current_total_bytes - getattr(self, "_last_total_bytes", 0)
-            # handle negative (counter reset or wrap) if needed
-            # The total is a sum over many ports, so a per-counter 32-bit wrap
-            # heuristic does not apply here: treat a negative delta as a reset.
-            delta_total = max(delta_total, 0)
-            # prefer using configured stable interval if available
-            delta_time = getattr(self, "update_seconds", 20)
-            if delta_time <= 0:
-                delta_time = 20
-            # Mbps: megabits per second
-            # (decimal megabits; first poll after start has no baseline -> 0 instead of a spike)
-            bandwidth_mbps = (
-                round((delta_total * 8) / 1_000_000 / delta_time, 2)
-                if self._last_total_bytes
-                else 0.0
-            )
-
-            # store for next run
-            self._last_total_bytes = current_total_bytes
-            # === SYSTEM OIDs ===
-            raw_system = await async_snmp_bulk(
-                self.hass,
-                self.host,
-                self.community,
-                self.snmp_port,
-                [oid for oid in self.system_oids.values() if oid],
-                mp_model=self.mp_model,
-            )
-
-            def get(oid_key: str) -> str | None:
-                oid = self.system_oids.get(oid_key)
-                return next((v for k, v in raw_system.items() if oid and k.startswith(oid)), None)
-
-            system = {
-                "cpu": get("cpu") or get("cpu_zyxel"),
-                "memory": get("memory") or get("memory_zyxel"),
-                "hostname": get("hostname"),
-                "uptime": get("uptime"),
-                "firmware": _short_firmware(get("firmware")),
-                "poe_total_watts": round(total_poe_mw / 1000.0, 2) if total_poe_mw > 0 else None,
-                "custom": get("custom"),
-            }
-
-            system["memory"] = await self._memory_percent(system["memory"])
-
-            return SwitchPortData(ports=ports_data, bandwidth_mbps=bandwidth_mbps, system=system)
-
+            return await self._async_poll()
+        except UpdateFailed:
+            raise  # the coordinator logs this once, and again when it recovers
         except Exception as err:
             _LOGGER.exception("Update failed for %s", self.host)
             raise UpdateFailed(str(err)) from err
 
+    async def _async_poll(self) -> SwitchPortData:
+        if not self.port_mapping:
+            # Fallback if detection somehow failed in __init__
+            self.port_mapping = {
+                p: {"if_index": p, "name": f"Port {p}", "is_sfp": False, "is_copper": True}
+                for p in self.ports
+            }
+
+        # After a poll that got no answer, ask once cheaply before sending a
+        # full poll (which would wait on every table's timeout).
+        if self.data is not None and not self.last_update_success and not await self._async_reachable():
+            raise UpdateFailed(f"No SNMP response from {self.host}:{self.snmp_port}")
+
+        if_indexes = [
+            (self.port_mapping.get(port) or {}).get("if_index", port) for port in self.ports
+        ]
+
+        # === PORT WALKS ===
+        table_keys = ["rx", "tx", "status", "speed", "name", "poe_power", "poe_status", "port_custom"]
+        if self.include_vlans:
+            table_keys.append("vlan")
+        oids = {key: (self.base_oids.get(key) or "") for key in table_keys}
+
+        hc_possible = (
+            self.mp_model != 0
+            and oids["rx"] == _IF_IN_OCTETS
+            and oids["tx"] == _IF_OUT_OCTETS
+        )
+        if hc_possible and self._use_hc:
+            oids["rx"], oids["tx"] = _IF_HC_IN_OCTETS, _IF_HC_OUT_OCTETS
+        elif hc_possible and self._use_hc is None:
+            oids["hc_rx"], oids["hc_tx"] = _IF_HC_IN_OCTETS, _IF_HC_OUT_OCTETS
+
+        walk_map = await self._async_read_tables(oids)
+        sample = time.monotonic()
+
+        def parse(raw: dict[str, str], int_val: bool = True) -> dict[int, Any]:
+            out = {}
+            for oid, val in raw.items():
+                try:
+                    idx = int(oid.split(".")[-1])
+                    out[idx] = int(val) if int_val else val
+                except (ValueError, IndexError):
+                    continue
+            return out
+
+        rx = parse(walk_map.get("rx", {}))
+        tx = parse(walk_map.get("tx", {}))
+        status = parse(walk_map.get("status", {}))
+        speed = parse(walk_map.get("speed", {}))
+        name = parse(walk_map.get("name", {}), int_val=False)
+        vlan = parse(walk_map.get("vlan", {}))
+        poe_power = self._parse_poe(walk_map.get("poe_power", {}))
+        poe_status = self._parse_poe(walk_map.get("poe_status", {}))
+        port_custom = parse(walk_map.get("port_custom", {}))
+
+        if "hc_rx" in oids and (rx or tx):
+            hc_rx = parse(walk_map.get("hc_rx", {}))
+            hc_tx = parse(walk_map.get("hc_tx", {}))
+            self._use_hc = self._hc_counters_usable(if_indexes, rx, tx, hc_rx, hc_tx)
+            if self._use_hc:
+                rx, tx = hc_rx, hc_tx
+                self._prev_counters = {}  # do not compare 64-bit with 32-bit values
+            _LOGGER.debug(
+                "%s: using %s traffic counters", self.host, "64-bit" if self._use_hc else "32-bit"
+            )
+
+        speed_oid = self.base_oids.get("speed") or ""
+        speed_is_ifspeed = _oid_is(speed_oid, CONF_OID_IFSPEED)
+        speed_is_mbps = _oid_is(speed_oid, CONF_OID_IFHIGHSPEED)
+        high_speed = await self._async_high_speed_fallback(speed_is_ifspeed, speed, status)
+
+        ports_data: dict[str, dict[str, Any]] = {}
+        port_speeds: dict[int, int] = {}
+        total_poe_mw = 0
+
+        for port, if_index in zip(self.ports, if_indexes):
+            p = str(port)
+
+            ports_data[p] = {
+                "status": "off",
+                "speed": 0,
+                "rx": 0,
+                "tx": 0,
+                "rx_bps_live": 0,
+                "tx_bps_live": 0,
+                "name": f"Port {port}",
+                "vlan": None,
+                "poe_power": 0,
+                "poe_status": 0,
+                "port_custom": 0,
+            }
+
+            # All per-port tables are keyed by the discovered SNMP ifIndex.
+            if (
+                any(if_index in table for table in (status, speed, rx, tx))
+                or if_index in poe_power
+                or if_index in poe_status
+            ):
+                HighLowSpeed = speed.get(if_index, 0)
+                if speed_is_mbps:
+                    HighLowSpeed = HighLowSpeed * 1000000  # ifHighSpeed is in Mbps
+                elif (
+                    speed_is_ifspeed
+                    and HighLowSpeed in (0, _IFSPEED_MAX)
+                    and high_speed.get(if_index, 0) > 0
+                ):
+                    HighLowSpeed = high_speed[if_index] * 1000000
+                elif HighLowSpeed < 100000: # check if we use the 32 or 64 bit variant
+                    HighLowSpeed = HighLowSpeed * 1000000 # convert to bps
+                port_speeds[if_index] = HighLowSpeed
+                ports_data[p].update({
+                    "status": "on" if status.get(if_index, 2) == 1 else "off",
+                    "speed": HighLowSpeed,
+                    "rx": rx.get(if_index, 0),
+                    "tx": tx.get(if_index, 0),
+                    "name": name.get(if_index, f"Port {port}"),
+                    "vlan": vlan.get(if_index),
+                    "poe_power": poe_power.get(if_index, 0),
+                    "poe_status": poe_status.get(if_index, 0),
+                    "port_custom": port_custom.get(if_index, 0),
+                })
+
+            total_poe_mw += poe_power.get(if_index, 0)
+
+        # === SYSTEM OIDs ===
+        raw_system = await async_snmp_bulk(
+            self.hass,
+            self.host,
+            self.community,
+            self.snmp_port,
+            [oid for oid in self.system_oids.values() if oid],
+            mp_model=self.mp_model,
+        )
+
+        def get(oid_key: str) -> str | None:
+            oid = self.system_oids.get(oid_key)
+            return raw_system.get(oid) if oid else None
+
+        system = {
+            "cpu": get("cpu"),
+            "memory": get("memory"),
+            "hostname": get("hostname"),
+            "uptime": get("uptime"),
+            "firmware": _short_firmware(get("firmware")),
+            "poe_total_watts": round(total_poe_mw / 1000.0, 2) if total_poe_mw > 0 else None,
+            "custom": get("custom"),
+        }
+
+        system["memory"] = await self._memory_percent(system["memory"])
+
+        # === TRAFFIC RATES ===
+        try:
+            uptime_ticks = int(system["uptime"]) if system["uptime"] is not None else None
+        except (TypeError, ValueError):
+            uptime_ticks = None
+        counters = {
+            idx: (rx[idx], tx[idx]) for idx in dict.fromkeys(if_indexes) if idx in rx and idx in tx
+        }
+        rates = self._compute_rates(sample, counters, port_speeds, uptime_ticks)
+        total_bps = 0
+        for port, if_index in zip(self.ports, if_indexes):
+            rx_bps, tx_bps = rates.get(if_index, (0, 0))
+            ports_data[str(port)]["rx_bps_live"] = rx_bps
+            ports_data[str(port)]["tx_bps_live"] = tx_bps
+            total_bps += rx_bps + tx_bps
+        # decimal megabits; the first poll has no baseline -> 0 instead of a spike
+        bandwidth_mbps = round(total_bps / 1_000_000, 2)
+
+        return SwitchPortData(ports=ports_data, bandwidth_mbps=bandwidth_mbps, system=system)
+
 # =============================================================================
 # Entities
 # =============================================================================
+def _device_manufacturer(coordinator: SwitchPortCoordinator) -> str:
+    manufacturer = getattr(coordinator, "manufacturer", None)
+    return manufacturer if manufacturer and manufacturer != "Unknown" else "Generic SNMP"
+
+
+def _to_float(value: Any) -> float | None:
+    """Return value as a float, or None when there is no numeric value."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 class SwitchPortBaseEntity(SensorEntity):
     _attr_has_entity_name = True
     _attr_should_poll = False
@@ -423,15 +610,15 @@ class SwitchPortBaseEntity(SensorEntity):
         self.coordinator = coordinator
         self.entry_id = entry_id
 
-        # STATIC DEVICE INFO (never changes)
+        # STATIC DEVICE INFO (name and firmware are refreshed by
+        # _async_update_device_info after each poll)
         sys_info = coordinator.data.system if coordinator.data else {}
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, f"{entry_id}_{self.coordinator.host}")},
             connections=set(),
             name=f"Switch {self.coordinator.host}",  # temporary before SNMP poll
-            manufacturer=sys_info.get("manufacturer") or "Generic SNMP",
-            model=sys_info.get("model") or f"{entry_id}",          # updated dynamically later
-            sw_version=sys_info.get("firmware"),          # updated dynamically later
+            manufacturer=_device_manufacturer(coordinator),
+            sw_version=sys_info.get("firmware"),
         )
 
     @property
@@ -450,9 +637,6 @@ class SwitchPortBaseEntity(SensorEntity):
         if hasattr(self, "_unsub_coordinator") and self._unsub_coordinator:
             self._unsub_coordinator()
             self._unsub_coordinator = None
-        if hasattr(self, "_unsub_devinfo") and self._unsub_devinfo:
-            self._unsub_devinfo()
-            self._unsub_devinfo = None
         await super().async_will_remove_from_hass()
 
     async def async_added_to_hass(self) -> None:
@@ -462,53 +646,6 @@ class SwitchPortBaseEntity(SensorEntity):
         # __init__) so disabled entities, which are constructed but never added to
         # hass, don't leave a listener that fires async_write_ha_state with hass=None.
         self._unsub_coordinator = self.coordinator.async_add_listener(self.async_write_ha_state)
-
-        @callback
-        def _update_device_info() -> None:
-            """
-            Update HA device registry with dynamic system info.
-            """
-            try:
-                if not self.coordinator.data:
-                    return
-    
-                system = self.coordinator.data.system
-    
-                raw_hostname = system.get("hostname") or ""
-                device_name = raw_hostname.strip() or f"Switch {self.coordinator.host}"
-                model = (system.get("model") or "")
-                firmware = system.get("firmware")
-    
-                # Update device registry entry
-                dev_reg = device_registry.async_get(self.hass)
-                identifier = (DOMAIN, f"{self.entry_id}_{self.coordinator.host}")
-                if hasattr(dev_reg, "async_get_device_by_identifier"):
-                    # HA 2026.11+: async_get_device is deprecated (breaks in 2027.8)
-                    device_entry = dev_reg.async_get_device_by_identifier(identifier, self.entry_id)
-                else:
-                    device_entry = dev_reg.async_get_device(identifiers={identifier})
-                if device_entry:
-                    dev_reg.async_update_device(
-                    device_entry.id,
-                    name=device_name,
-                    model=model,
-                    sw_version=firmware,
-                    )
-            except Exception as err:  # noqa: BLE001 - device-registry refresh must not break the update
-                _LOGGER.error(
-                    "Entity update failed for %s with error %s",
-                    self.coordinator.host,
-                    err,
-                )
-    
-        # Run on each coordinator update
-        self._unsub_devinfo = self.coordinator.async_add_listener(_update_device_info)
-
-        # Also run immediately on entity creation (if we already have data)
-        if self.coordinator.data:
-            _update_device_info()
-
-
 
 
 # --- Aggregate and Port Sensors ---
@@ -578,6 +715,10 @@ class PortStatusSensor(SwitchPortBaseEntity):
     """Port status (on/off) sensor, acting as the primary port entity."""
     _attr_has_entity_name = True
     _attr_should_poll = False
+    # These change on every poll. The card reads them from the live state; they
+    # are kept out of the recorder so the database does not store a new
+    # attribute set per port per poll.
+    _unrecorded_attributes = frozenset({"rx_bps", "tx_bps", "rx_bps_live", "tx_bps_live"})
     
     def __init__(self, coordinator: SwitchPortCoordinator, entry_id: str, port: int) -> None:
         super().__init__(coordinator, entry_id)
@@ -585,11 +726,6 @@ class PortStatusSensor(SwitchPortBaseEntity):
         self._attr_name = f"Port {port} Status"
         self._attr_unique_id = f"{entry_id}_{self.coordinator.host}_port_{port}_status"
         self._attr_icon = "mdi:lan"
-
-        # For live traffic calculation
-        self._last_rx_bytes: int | None = None
-        self._last_tx_bytes: int | None = None
-        self._last_update: float | None = None
 
     @property
     def native_value(self) -> str | None:
@@ -628,55 +764,7 @@ class PortStatusSensor(SwitchPortBaseEntity):
             # === LIFETIME VALUES (always available) ===
             raw_rx_bytes = p.get("rx", 0)
             raw_tx_bytes = p.get("tx", 0)
-    
-            # === LIVE RATE CALCULATION (only if we have previous data) ===
-            now = datetime.now().timestamp()
-            rx_bps_live = 0
-            tx_bps_live = 0
-    
-            if (self._last_rx_bytes is not None
-                and self._last_tx_bytes is not None
-                and self._last_update is not None
-                and now > self._last_update):
-    
-                actual_delta = now - self._last_update
-                delta_time = actual_delta if actual_delta < (self.coordinator.update_seconds * 1.5) else self.coordinator.update_seconds
-    
-                if delta_time > 0:
-                    # --- RAW DELTAS ---
-                    delta_rx = raw_rx_bytes - self._last_rx_bytes
-                    delta_tx = raw_tx_bytes - self._last_tx_bytes
-            
-                    # --- HANDLE 32-bit WRAPAROUND ---
-                    # Most switches use 32-bit counters for ifHC* until > 4GB
-                    MAX32 = 4294967296  # 2^32
-            
-                    # If previous value was "close" to wrap limit → wrap happened
-                    if delta_rx < 0 and self._last_rx_bytes > 3_000_000_000:
-                        delta_rx = (MAX32 - self._last_rx_bytes) + raw_rx_bytes
-            
-                    if delta_tx < 0 and self._last_tx_bytes > 3_000_000_000:
-                        delta_tx = (MAX32 - self._last_tx_bytes) + raw_tx_bytes
-    
-            
-                    # --- COMPUTE LIVE BPS ---
-                    rx_bps_live = int(delta_rx * 8 / delta_time)
-                    tx_bps_live = int(delta_tx * 8 / delta_time)
-            
-                    # --- FINAL SAFETY CLAMP ---
-                    MAX_SAFE_BPS = 20_000_000_000
-                    if rx_bps_live < 0 or rx_bps_live > MAX_SAFE_BPS:
-                        _LOGGER.warning("RX counter reset or spurious data detected. Dropping rate data.")
-                        rx_bps_live = 0
-                        
-                    if tx_bps_live < 0 or tx_bps_live > MAX_SAFE_BPS:
-                        _LOGGER.warning("TX counter reset or spurious data detected. Dropping rate data.")
-                        tx_bps_live = 0
-    
-            # Store for next poll
-            self._last_rx_bytes = raw_rx_bytes
-            self._last_tx_bytes = raw_tx_bytes
-            self._last_update = now
+
             port_info = self.coordinator.port_mapping.get(int(self.port), {})
             has_poe = (
                 p.get("poe_power", 0) > 0 or
@@ -690,9 +778,9 @@ class PortStatusSensor(SwitchPortBaseEntity):
                 # Legacy — kept for old cards / backward compatibility
                 "rx_bps": raw_rx_bytes * 8,
                 "tx_bps": raw_tx_bytes * 8,
-                # NEW — real live rates (used when card has show_live_traffic: true)
-                "rx_bps_live": rx_bps_live,
-                "tx_bps_live": tx_bps_live,
+                # Live rates, worked out once per poll by the coordinator
+                "rx_bps_live": p.get("rx_bps_live", 0),
+                "tx_bps_live": p.get("tx_bps_live", 0),
                 # SFP / Copper detection (universal — works on Zyxel, TP-Link, QNAP, ASUS, etc.)
                 "is_sfp": bool(port_info.get("is_sfp", False)),
                 "is_copper": bool(port_info.get("is_copper", True)),
@@ -709,7 +797,7 @@ class PortStatusSensor(SwitchPortBaseEntity):
                 })
             return attrs
         except Exception as e:  # noqa: BLE001 - attributes must never raise
-          _LOGGER.debug("Error calculating live traffic for port %s: %s", self.port, e)
+          _LOGGER.debug("Error building attributes for port %s: %s", self.port, e)
         return {}
 
 # --- System Sensors ---
@@ -731,11 +819,8 @@ class SystemCpuSensor(SwitchPortBaseEntity):
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
         if not self.coordinator.data:
-            return 0
-        try:
-            return float(self.coordinator.data.system.get("cpu") or 0)
-        except (ValueError, TypeError):
-            return 0
+            return None
+        return _to_float(self.coordinator.data.system.get("cpu"))
             
 class CustomValueSensor(SwitchPortBaseEntity):
     _attr_name = "Custom Value"
@@ -772,11 +857,8 @@ class SystemMemorySensor(SwitchPortBaseEntity):
     def native_value(self) -> float | None:
         """Return the state of the sensor."""
         if not self.coordinator.data:
-            return 0
-        try:
-            return float(self.coordinator.data.system.get("memory") or 0)
-        except (ValueError, TypeError):
-            return 0
+            return None
+        return _to_float(self.coordinator.data.system.get("memory"))
 
 
 class SystemUptimeSensor(SwitchPortBaseEntity):
@@ -795,13 +877,10 @@ class SystemUptimeSensor(SwitchPortBaseEntity):
     def native_value(self) -> int | None:
         """Return the state of the sensor (in seconds)."""
         if not self.coordinator.data:
-            return 0
-        try:
-            # Uptime OID typically returns hundredths of a second. Convert to seconds.
-            uptime_hsec = int(self.coordinator.data.system.get("uptime") or 0)
-            return int(uptime_hsec / 100)
-        except (ValueError, TypeError):
-            return 0
+            return None
+        # Uptime OID typically returns hundredths of a second. Convert to seconds.
+        uptime_hsec = _to_float(self.coordinator.data.system.get("uptime"))
+        return int(uptime_hsec / 100) if uptime_hsec is not None else None
 
 
 class SystemHostnameSensor(SwitchPortBaseEntity):
@@ -852,3 +931,31 @@ async def async_setup_entry(
         entities.append(PortStatusSensor(coordinator, entry.entry_id, port))
 
     async_add_entities(entities)
+
+    @callback
+    def _async_update_device_info() -> None:
+        """Keep the device's name and firmware in step with the switch."""
+        if not coordinator.data:
+            return
+        try:
+            system = coordinator.data.system
+            dev_reg = device_registry.async_get(hass)
+            identifier = (DOMAIN, f"{entry.entry_id}_{coordinator.host}")
+            if hasattr(dev_reg, "async_get_device_by_identifier"):
+                # HA 2026.11+: async_get_device is deprecated (breaks in 2027.8)
+                device_entry = dev_reg.async_get_device_by_identifier(identifier, entry.entry_id)
+            else:
+                device_entry = dev_reg.async_get_device(identifiers={identifier})
+            if device_entry:
+                dev_reg.async_update_device(
+                    device_entry.id,
+                    name=(system.get("hostname") or "").strip() or f"Switch {coordinator.host}",
+                    manufacturer=_device_manufacturer(coordinator),
+                    sw_version=system.get("firmware"),
+                )
+        except Exception as err:  # noqa: BLE001 - device-registry refresh must not break the update
+            _LOGGER.error("Device info update failed for %s: %s", coordinator.host, err)
+
+    # Once per poll for the whole switch (it used to run in every entity).
+    entry.async_on_unload(coordinator.async_add_listener(_async_update_device_info))
+    _async_update_device_info()

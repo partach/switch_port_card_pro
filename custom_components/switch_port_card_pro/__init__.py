@@ -15,6 +15,7 @@ from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import async_get_integration
 
 from .const import (
     CONF_COMMUNITY,
@@ -32,6 +33,7 @@ from .sensor import SwitchPortCoordinator
 from .snmp_helper import (
     async_snmp_reachable,
     discover_physical_ports,
+    normalize_oid,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -99,6 +101,12 @@ def _is_card_resource(url: str) -> bool:
     return url.split("?")[0].endswith(f"/{CARD_FILE}")
 
 
+def _versioned_url(url: str, version: str | None) -> str:
+    """Return url with ?v=<version>, so browsers fetch the card again after an update."""
+    path = url.split("?")[0]
+    return f"{path}?v={version}" if version else path
+
+
 async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
     """Register the custom card as a Lovelace resource, exactly once."""
     lovelace_data = hass.data.get("lovelace")
@@ -113,6 +121,12 @@ async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
 
     if not getattr(resources, "loaded", True):
         await resources.async_load()
+
+    try:
+        version = str((await async_get_integration(hass, DOMAIN)).version or "") or None
+    except Exception as err:  # noqa: BLE001 - the version is only used for cache busting
+        _LOGGER.debug("Could not read the integration version: %s", err)
+        version = None
 
     existing = [
         item for item in resources.async_items()
@@ -143,18 +157,31 @@ async def async_register_card(hass: HomeAssistant, entry: ConfigEntry):
             else:
                 _LOGGER.info("Removed duplicate card resource: %s", duplicate.get("url"))
 
-        _LOGGER.debug("Card already registered: %s", existing[0].get("url"))
+        # Keep the entry (and its path, whoever wrote it), but point it at this
+        # version so browsers do not keep serving the previous card from cache.
+        current = existing[0]
+        wanted = _versioned_url(current.get("url", ""), version)
+        if version and current.get("id") and current.get("url") != wanted and hasattr(resources, "async_update_item"):
+            try:
+                await resources.async_update_item(current["id"], {"url": wanted})
+            except (HomeAssistantError, KeyError, ValueError) as err:
+                _LOGGER.debug("Could not update card resource %s: %s", current.get("url"), err)
+            else:
+                _LOGGER.debug("Card resource updated: %s", wanted)
+        else:
+            _LOGGER.debug("Card already registered: %s", current.get("url"))
         return
 
+    url = _versioned_url(CARD_URL, version)
     try:
         await resources.async_create_item({
             "res_type": "module",
-            "url": CARD_URL,
+            "url": url,
         })
     except (HomeAssistantError, KeyError, ValueError) as err:
-        _LOGGER.warning("Could not register card resource %s: %s", CARD_URL, err)
+        _LOGGER.warning("Could not register card resource %s: %s", url, err)
         return
-    _LOGGER.debug("Card registered: %s", CARD_URL)
+    _LOGGER.debug("Card registered: %s", url)
 
 def _migrate_host_ids(hass: HomeAssistant, entry: ConfigEntry, host: str) -> None:
     """Keep the device and port sensors when the switch's address changes.
@@ -230,7 +257,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         _LOGGER.info("Setting up %s", DOMAIN)
     await async_install_frontend_resource(hass) # copy to card to the location it is supposed to be at.
     await async_register_card(hass,entry)
-    host = entry.data[CONF_HOST]
+    host = str(entry.data[CONF_HOST]).strip()
     community = entry.data[CONF_COMMUNITY]
     update_seconds = max(3, entry.options.get("update_interval", 20))
     include_vlans = entry.options.get(CONF_INCLUDE_VLANS, True)
@@ -354,26 +381,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # 2. Update detection metadata
             new_options["detection_method"] = detection_summary
             
-            # 3. Port validation and configuration
+            # 3. Monitor exactly the ports selected in the options
             all_detected = sorted(int(p) for p in detected)
             
             if isinstance(user_ports, list) and user_ports:
-                max_user_port = max(user_ports)
-                
-                # Warn if user configured more ports than detected
-                if max_user_port > len(all_detected):
+                ports = sorted({int(p) for p in user_ports})
+
+                # Warn about selected ports the switch did not report
+                unknown_ports = [p for p in ports if p not in detected]
+                if unknown_ports:
                     _LOGGER.warning(
-                        "User configured %d ports on %s, but only %d detected. "
-                        "Extra ports may not work correctly.",
-                        max_user_port, host, len(all_detected)
+                        "Ports %s are selected on %s, but only %d ports were detected. "
+                        "They may not work correctly.",
+                        unknown_ports, host, len(all_detected)
                     )
-                
-                # Use detected ports up to user's limit
-                ports = [p for p in all_detected if p <= max_user_port]
-                
-                # If user configured more ports than detected, fill in the rest
-                if max_user_port > max(all_detected):
-                    ports.extend(range(max(all_detected) + 1, max_user_port + 1))
             else:
                 # User didn't configure specific ports, use all detected
                 ports = all_detected.copy()
@@ -398,26 +419,30 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 host, len(ports)
             )
 
-    # Build OID sets
+    # Build OID sets (cleaned: a pasted ".1.3.6..." or a trailing space would
+    # otherwise make the table silently come back empty)
+    def _oid(option: str, default: str) -> str:
+        return normalize_oid(entry.options.get(option, default))
+
     base_oids = {
-        "rx": entry.options.get("oid_rx", DEFAULT_BASE_OIDS["rx"]),
-        "tx": entry.options.get("oid_tx", DEFAULT_BASE_OIDS["tx"]),
-        "status": entry.options.get("oid_status", DEFAULT_BASE_OIDS["status"]),
-        "speed": entry.options.get("oid_speed", DEFAULT_BASE_OIDS["speed"]),
-        "name": entry.options.get("oid_name", DEFAULT_BASE_OIDS.get("name", "")),
-        "vlan": entry.options.get("oid_vlan", DEFAULT_BASE_OIDS.get("vlan", "")),
-        "poe_power": entry.options.get("oid_poe_power", DEFAULT_BASE_OIDS.get("poe_power", "")),
-        "poe_status": entry.options.get("oid_poe_status", DEFAULT_BASE_OIDS.get("poe_status", "")),
-        "port_custom": entry.options.get("oid_port_custom", DEFAULT_BASE_OIDS.get("port_custom", "")),
+        "rx": _oid("oid_rx", DEFAULT_BASE_OIDS["rx"]),
+        "tx": _oid("oid_tx", DEFAULT_BASE_OIDS["tx"]),
+        "status": _oid("oid_status", DEFAULT_BASE_OIDS["status"]),
+        "speed": _oid("oid_speed", DEFAULT_BASE_OIDS["speed"]),
+        "name": _oid("oid_name", DEFAULT_BASE_OIDS.get("name", "")),
+        "vlan": _oid("oid_vlan", DEFAULT_BASE_OIDS.get("vlan", "")),
+        "poe_power": _oid("oid_poe_power", DEFAULT_BASE_OIDS.get("poe_power", "")),
+        "poe_status": _oid("oid_poe_status", DEFAULT_BASE_OIDS.get("poe_status", "")),
+        "port_custom": _oid("oid_port_custom", DEFAULT_BASE_OIDS.get("port_custom", "")),
     }
 
     system_oids = {
-        "cpu": entry.options.get("oid_cpu", DEFAULT_SYSTEM_OIDS.get("cpu", "")),
-        "memory": entry.options.get("oid_memory", DEFAULT_SYSTEM_OIDS.get("memory", "")),
-        "firmware": entry.options.get("oid_firmware", DEFAULT_SYSTEM_OIDS.get("firmware", "")),
-        "hostname": entry.options.get("oid_hostname", DEFAULT_SYSTEM_OIDS.get("hostname", "")),
-        "uptime": entry.options.get("oid_uptime", DEFAULT_SYSTEM_OIDS.get("uptime", "")),
-        "custom": entry.options.get("oid_custom", DEFAULT_SYSTEM_OIDS.get("custom", "")),
+        "cpu": _oid("oid_cpu", DEFAULT_SYSTEM_OIDS.get("cpu", "")),
+        "memory": _oid("oid_memory", DEFAULT_SYSTEM_OIDS.get("memory", "")),
+        "firmware": _oid("oid_firmware", DEFAULT_SYSTEM_OIDS.get("firmware", "")),
+        "hostname": _oid("oid_hostname", DEFAULT_SYSTEM_OIDS.get("hostname", "")),
+        "uptime": _oid("oid_uptime", DEFAULT_SYSTEM_OIDS.get("uptime", "")),
+        "custom": _oid("oid_custom", DEFAULT_SYSTEM_OIDS.get("custom", "")),
     }
 
     _migrate_host_ids(hass, entry, host)

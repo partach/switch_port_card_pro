@@ -18,6 +18,11 @@ from pysnmp.hlapi.v3arch.asyncio import (
     walk_cmd,
 )
 
+try:
+    from pysnmp.hlapi.v3arch.asyncio import bulk_walk_cmd
+except ImportError:  # very old pysnmp 7 builds
+    bulk_walk_cmd = None
+
 from .const import (
     CONF_OID_IDESCR,
     CONF_OID_IFHIGHSPEED,
@@ -36,6 +41,27 @@ _LOGGER = logging.getLogger(__name__)
 #   3 = comboRegular
 #   4 = comboFiberOptics
 CISCO_SB_TRANSCEIVER_TYPE_OID = "1.3.6.1.4.1.9.6.1.101.43.1.1.7"
+
+# Rows asked for per GETBULK request. Small enough to fit one UDP packet on
+# tables with long strings (ifAlias), large enough to read 48 ports in 3 requests.
+BULK_MAX_REPETITIONS = 20
+
+_OID_RE = re.compile(r"^\d+(\.\d+)*$")
+
+
+def normalize_oid(oid: str | None) -> str:
+    """Return an OID without surrounding spaces or dots ('' for none).
+
+    OIDs are often pasted from snmpwalk output as '.1.3.6.1...' or with a
+    trailing space; left as they are, the walk silently returns nothing.
+    """
+    return (oid or "").strip().strip(".").strip()
+
+
+def is_valid_oid(oid: str) -> bool:
+    """Return True for a numeric dotted OID (after normalize_oid)."""
+    return bool(_OID_RE.match(oid))
+
 
 # Global engine and lock for thread-safe initialization
 _SNMP_ENGINE = None
@@ -128,7 +154,7 @@ async def async_snmp_get(
         transport = await UdpTransportTarget.create((host, snmp_port))
         transport.timeout = timeout
         transport.retries = retries
-        obj_identity = ObjectIdentity(oid)
+        obj_identity = ObjectIdentity(normalize_oid(oid))
         
         error_indication, error_status, _error_index, var_binds = await get_cmd(
             engine,
@@ -209,17 +235,25 @@ async def async_snmp_walk(
     timeout: int = 10,
     retries: int = 3,
     mp_model: int = 1,
+    bulk: bool = False,
 ) -> dict[str, str]:
     """
-    Async SNMP WALK using the high-level walkCmd.
+    Async SNMP WALK of the subtree under base_oid.
     Returns {full_oid: value} for all OIDs under base_oid.
+
+    bulk=True uses GETBULK (several rows per request) instead of GETNEXT (one
+    row per request). GETBULK does not exist in SNMPv1, so it is only used with
+    v2c; callers should verify an agent handles it before relying on it.
     """
-    if not base_oid or not base_oid.strip():
+    base_oid = normalize_oid(base_oid)
+    if not base_oid:
         return {}
 
+    use_bulk = bulk and mp_model != 0 and bulk_walk_cmd is not None
     engine = await _ensure_engine(hass)
     results: dict[str, str] = {}
     transport = None
+    subtree = base_oid + "."
 
     try:
         # Create and configure transport
@@ -227,17 +261,29 @@ async def async_snmp_walk(
         transport.timeout = timeout
         transport.retries = retries
 
-        # Use walk_cmd for the operation
         obj_identity = ObjectIdentity(base_oid)
-        iterator = walk_cmd(
-            engine,
-            CommunityData(community, mpModel=mp_model),
-            transport,
-            ContextData(),
-            ObjectType(obj_identity),
-            lexicographicMode=False,
-            ignoreNonIncreasingOid=True,
-        )
+        if use_bulk:
+            iterator = bulk_walk_cmd(
+                engine,
+                CommunityData(community, mpModel=mp_model),
+                transport,
+                ContextData(),
+                0,
+                BULK_MAX_REPETITIONS,
+                ObjectType(obj_identity),
+                lexicographicMode=False,
+                ignoreNonIncreasingOid=True,
+            )
+        else:
+            iterator = walk_cmd(
+                engine,
+                CommunityData(community, mpModel=mp_model),
+                transport,
+                ContextData(),
+                ObjectType(obj_identity),
+                lexicographicMode=False,
+                ignoreNonIncreasingOid=True,
+            )
         
         try:
             async for error_indication, error_status, error_index, var_binds in iterator:
@@ -253,7 +299,7 @@ async def async_snmp_walk(
                     oid, value = var_bind
                     oid_str = str(oid)
                     # Double-check we are still in the tree
-                    if not oid_str.startswith(base_oid):
+                    if not oid_str.startswith(subtree):
                         return results
                     # With ignoreNonIncreasingOid an agent that hands back an OID
                     # it already sent would keep the walk going forever.
@@ -367,10 +413,11 @@ async def discover_physical_ports(
         )
         
         # Step 4: Get sysDescr for manufacturer info
-        sys_descr_data = await async_snmp_walk(
-            hass, host, community, snmp_port, CONF_OID_SYSDESCR, mp_model=mp_model
-        )
-        sys_descr = next(iter(sys_descr_data.values())) if sys_descr_data else "Unknown"
+        # sysDescr.0 is a single value: a walk of it returns nothing, so GET it.
+        sys_descr = await async_snmp_get(
+            hass, host, community, snmp_port, CONF_OID_SYSDESCR,
+            timeout=5, retries=1, mp_model=mp_model,
+        ) or "Unknown"
         _LOGGER.debug("sysDescr from %s: %s", host, sys_descr)
         
         # Extract manufacturer from sysDescr
@@ -474,19 +521,50 @@ async def discover_physical_ports(
         return {}
 
 
+# sysDescr keyword -> vendor, checked in order (case-insensitive).
+_VENDOR_KEYWORDS = (
+    ("mikrotik", "MikroTik"), ("routeros", "MikroTik"), ("swos", "MikroTik"),
+    ("cisco", "Cisco"), ("catalyst", "Cisco"),
+    ("zyxel", "Zyxel"),
+    ("tp-link", "TP-Link"), ("jetstream", "TP-Link"), ("omada", "TP-Link"),
+    ("netgear", "Netgear"), ("prosafe", "Netgear"),
+    ("d-link", "D-Link"),
+    ("ubiquiti", "Ubiquiti"), ("edgeswitch", "Ubiquiti"), ("unifi", "Ubiquiti"),
+    ("aruba", "Aruba"), ("procurve", "HPE"), ("officeconnect", "HPE"),
+    ("hewlett", "HPE"), ("hpe ", "HPE"), ("hp ", "HPE"),
+    ("juniper", "Juniper"), ("junos", "Juniper"),
+    ("h3c", "H3C"), ("huawei", "Huawei"), ("qnap", "QNAP"), ("asus", "ASUS"),
+    ("dell", "Dell"), ("extreme", "Extreme Networks"), ("fortiswitch", "Fortinet"),
+    ("fortinet", "Fortinet"), ("linksys", "Linksys"), ("trendnet", "TRENDnet"),
+    ("arista", "Arista"), ("ruckus", "Ruckus"), ("brocade", "Brocade"),
+    ("allied tele", "Allied Telesis"), ("edgecore", "Edgecore"),
+    ("edge-core", "Edgecore"), ("planet", "PLANET"), ("engenius", "EnGenius"),
+    ("synology", "Synology"), ("zte", "ZTE"), ("lancom", "LANCOM"),
+)
+_NOT_A_VENDOR = {
+    "version", "software", "hardware", "release", "build", "linux", "switch",
+    "gigabit", "managed", "smart", "ethernet", "layer", "the", "unknown", "snmp",
+    "fast", "web", "port", "poe",
+}
+
+
 def _extract_manufacturer(sys_descr: str) -> str:
     """Extract manufacturer name from sysDescr string."""
     if not sys_descr or sys_descr == "Unknown":
         return "Unknown"
-    
-    # Common patterns: "H3C S3100-26C, Software Version..." → "H3C"
-    first_word = sys_descr.split(" ")[0]
-    
-    # Reject common non-manufacturer words
-    if first_word.lower() in ("version", "software", "hardware", "release", "build"):
-        return "Unknown"
-    
-    return first_word
+
+    lowered = sys_descr.lower() + " "
+    for keyword, vendor in _VENDOR_KEYWORDS:
+        # at the start of a word, so "asus" does not match "pegasus"
+        if re.search(rf"(?<![a-z]){re.escape(keyword)}", lowered):
+            return vendor
+
+    # Otherwise the first word, if it looks like a name rather than a model
+    # number or a generic word: "Acme S3100-26C, Software Version..." -> "Acme"
+    first_word = sys_descr.split(" ")[0].strip(",;:")
+    if len(first_word) >= 3 and first_word.isalpha() and first_word.lower() not in _NOT_A_VENDOR:
+        return first_word
+    return "Unknown"
 
 
 def _is_virtual_interface(descr_lower: str) -> bool:
