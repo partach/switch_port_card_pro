@@ -56,6 +56,9 @@
           "snmp_version": "SNMP-Version"
         }
       }
+    },
+    "error": {
+      "invalid_oid": "Keine gültige OID. Zahlen mit Punkten getrennt, z. B. 1.3.6.1.2.1.2.2.1.8"
     }
   }
 }
