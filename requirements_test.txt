@@ -1,0 +1,4 @@
+# Test dependencies (python -m pytest). Pinned so CI does not break when a new
+# release changes behaviour; raise them deliberately.
+pytest-homeassistant-custom-component==0.13.316
+pysnmp==7.1.34
