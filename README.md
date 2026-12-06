@@ -156,10 +156,21 @@ For the 'port oid's' the integration will walk these oid's (meaning the sw puts 
 | x     | `sensor.switch_192_168_1_1_port_x_status`   | `port_name`            | Port description / name              | `1.3.6.1.2.1.31.1.1.1.18`        |
 | x     | `sensor.switch_192_168_1_1_port_x_status`   | `status`               | Link state (up/down)                 | `1.3.6.1.2.1.2.2.1.8`             |
 | x     | `sensor.switch_192_168_1_1_port_x_status`   | `speed_bps`            | Current link speed in bps (with ifSpeed, ifHighSpeed is read automatically for ports above ~4 Gbps) | `1.3.6.1.2.1.2.2.1.5`  (32 bit)  `1.3.6.1.2.1.31.1.1.1.15`  (64 bit) |  
-| x     | `sensor.switch_192_168_1_1_port_x_status`   | `rx_bps_live`          | Real-time RX bandwidth (bps)         | Custom calculation / script         |
-| x     | `sensor.switch_192_168_1_1_port_x_status`   | `tx_bps_live`          | Real-time TX bandwidth (bps)         | Custom calculation / script         |
+| x     | `sensor.switch_192_168_1_1_port_x_status`   | `rx_bps_live`          | Real-time RX bandwidth (bps)         | Calculated from `1.3.6.1.2.1.2.2.1.10`; the 64-bit counter `1.3.6.1.2.1.31.1.1.1.6` is used automatically when the switch has it (SNMP v2c) |
+| x     | `sensor.switch_192_168_1_1_port_x_status`   | `tx_bps_live`          | Real-time TX bandwidth (bps)         | Calculated from `1.3.6.1.2.1.2.2.1.16`; 64-bit `1.3.6.1.2.1.31.1.1.1.10` when available |
 | x     | `sensor.switch_192_168_1_1_port_x_status`   | `poe_enabled`          | PoE enabled on port                  | `1.3.6.1.4.1.<vendor>.poe.x`       |
 | x     | `sensor.switch_192_168_1_1_port_x_status`   | `vlan_id`              | Current VLAN (if supported)          | `1.3.6.1.2.1.17.7.1.4.5.1.1`     |
+
+## Troubleshooting
+- **A switch shows as unavailable / "No SNMP response"**: the integration gets no SNMP answer. Check the address, SNMP port and community with **Reconfigure** (⋮ menu of the switch entry), and the SNMP version in the options. Old switches and e.g. MikroTik SwOS only speak SNMP v1; this is detected when a switch is added.
+- **Download diagnostics** (⋮ menu of the switch entry) gives a file with the detected ports, the OIDs in use and the last values read. The SNMP community is left out. Please attach it when reporting an issue.
+- OIDs can be pasted as `.1.3.6.1...` or `1.3.6.1...`; spaces and leading/trailing dots are removed.
+
+## Development
+```
+pip install -r requirements_test.txt
+python -m pytest
+```
 
 ## Discussion 
 See [here](https://github.com/partach/switch_port_card_pro/discussions)

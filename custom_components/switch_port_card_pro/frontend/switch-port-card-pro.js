@@ -44,6 +44,19 @@ const DEFAULT_CONFIG = {
   },
 };
 
+// Text that comes from the switch (names, descriptions, firmware) or from other
+// entities must never be inserted as HTML: escape it first.
+const escapeHtml = (value) =>
+  String(value ?? "").replace(/[&<>"']/g, (ch) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[ch]
+  ));
+
+// State of an entity, or null when it has no usable value.
+const stateOrNull = (entity) => {
+  const state = entity?.state;
+  return state == null || state === "unknown" || state === "unavailable" || state === "" ? null : state;
+};
+
 class SwitchPortCardPro extends HTMLElement {
   constructor() {
     super();
@@ -67,6 +80,28 @@ class SwitchPortCardPro extends HTMLElement {
       ...DEFAULT_CONFIG,
       ...config,
     };
+    this._renderedEntities = null;  // config changed: render on the next update
+  }
+
+  // True when one of this card's entities (or an override entity) has a new state.
+  _needsRender(hass) {
+    const watched = { ...this._entities };
+    Object.values(this._config.system_box_overrides || {}).forEach((id) => {
+      if (id) watched[`override:${id}`] = hass.states[id];
+    });
+    const previous = this._renderedEntities;
+    const now = Date.now();
+    const keys = Object.keys(watched);
+    const changed =
+      !previous ||
+      now - this._renderedAt > 30000 ||  // keeps "last seen" and hidden-port timers moving
+      keys.length !== Object.keys(previous).length ||
+      keys.some((key) => previous[key] !== watched[key]);
+    if (changed) {
+      this._renderedEntities = watched;
+      this._renderedAt = now;
+    }
+    return changed;
   }
 
   set hass(hass) {
@@ -85,28 +120,9 @@ class SwitchPortCardPro extends HTMLElement {
     if (!this.shadowRoot.querySelector("ha-card")) {
       this._createSkeleton();
     }
-    // Handle ha-entity-picker changes
-    this.querySelectorAll("ha-entity-picker").forEach(picker => {
-      picker.addEventListener("value-changed", (ev) => {
-        const key = picker.configValue;  // e.g. "system_box_overrides.cpu"
-        const value = ev.detail.value || "";
-
-        const newConfig = structuredClone(this._config);
-        const keys = key.split(".");
-        let target = newConfig;
-        for (let i = 0; i < keys.length - 1; i++) {
-          target = target[keys[i]] = target[keys[i]] || {};
-        }
-        target[keys[keys.length - 1]] = value;
-
-        this._config = newConfig;
-        this.dispatchEvent(new CustomEvent("config-changed", {
-          detail: { config: newConfig },
-          bubbles: true,
-          composed: true
-        }));
-      });
-    });
+    // Home Assistant sets hass on every state change anywhere; only rebuild the
+    // card when one of its own entities changed.
+    if (!this._needsRender(hass)) return;
 
     this._render();
   }
@@ -615,9 +631,9 @@ class SwitchPortCardPro extends HTMLElement {
     const bw=e.bandwidth, cpu=e.cpu, mem=e.memory, fw=e.firmware, up=e.uptime, host=e.hostname, poe=e.total_poe, customVal=e.custom_value;
 
     // Header + Bandwidth
-    this.shadowRoot.getElementById("title").textContent = this._config.name || (host?.state?.trim()) || "Switch";
+    this.shadowRoot.getElementById("title").textContent = this._config.name || (stateOrNull(host) || "").trim() || "Switch";
     let bwText = "— Mbps";
-    if (bw?.state) {
+    if (stateOrNull(bw) !== null && !isNaN(Number(bw.state))) {
       let val = Number(bw.state);
       const u = (bw.attributes?.unit_of_measurement || "").toLowerCase();
       let unit = "Mbps";  // default
@@ -639,11 +655,11 @@ class SwitchPortCardPro extends HTMLElement {
     const sysCfg = this._config.system_boxes || {};
     if (this._config.show_system_info !== false) {
       const makeBox = (value, label) => {
-        if (value == null || value === "unknown") return '';
+        if (value == null || value === "unknown" || value === "unavailable") return '';
         const isLong = value.toString().length > 10;
         return `<div class="info-box ${isLong ? 'firmware' : ''}">
-          <div class="info-value">${value}</div>
-          <div class="info-label">${label}</div>
+          <div class="info-value">${escapeHtml(value)}</div>
+          <div class="info-label">${escapeHtml(label)}</div>
         </div>`;
       };
       const getEntity = (overrideKey, fallbackEntity) => {
@@ -653,15 +669,25 @@ class SwitchPortCardPro extends HTMLElement {
         }
         return fallbackEntity;
       };
+      // Numeric state of a box, or null when there is no (numeric) value.
+      const numberOf = (overrideKey, fallbackEntity) => {
+        const state = stateOrNull(getEntity(overrideKey, fallbackEntity));
+        return state === null || isNaN(Number(state)) ? null : Number(state);
+      };
+      const textOf = (overrideKey, fallbackEntity) => stateOrNull(getEntity(overrideKey, fallbackEntity));
+      const cpuVal = numberOf("cpu", cpu);
+      const memVal = numberOf("memory", mem);
+      const upVal = numberOf("uptime", up);
+      const poeVal = textOf("poe", poe);
 
       this.shadowRoot.getElementById("system").innerHTML = `
-        ${sysCfg.cpu ? makeBox(getEntity("cpu", cpu)?.state != null ? Math.round(getEntity("cpu", cpu).state) + "%" : null, "CPU") : ""}
-        ${sysCfg.memory ? makeBox(getEntity("memory", mem)?.state != null ? Math.round(getEntity("memory", mem).state) + "%" : null, "Memory") : ""}
-        ${sysCfg.uptime ? makeBox(getEntity("uptime", up)?.state != null ? this._formatTime(Number(getEntity("uptime", up).state)) : null, "Up-time") : ""}
-        ${sysCfg.hostname ? makeBox(getEntity("hostname", host)?.state, "Host") : ""}
-        ${sysCfg.poe ? makeBox(getEntity("poe", poe)?.state != null ? getEntity("poe", poe).state + " W" : null, "PoE Total") : ""}
-        ${sysCfg.firmware ? makeBox(getEntity("firmware", fw)?.state, "Firmware") : ""}
-        ${sysCfg.custom ? makeBox(getEntity("custom", customVal)?.state, this._config.custom_text) : ""}
+        ${sysCfg.cpu ? makeBox(cpuVal !== null ? Math.round(cpuVal) + "%" : null, "CPU") : ""}
+        ${sysCfg.memory ? makeBox(memVal !== null ? Math.round(memVal) + "%" : null, "Memory") : ""}
+        ${sysCfg.uptime ? makeBox(upVal !== null ? this._formatTime(upVal) : null, "Up-time") : ""}
+        ${sysCfg.hostname ? makeBox(textOf("hostname", host), "Host") : ""}
+        ${sysCfg.poe ? makeBox(poeVal !== null ? poeVal + " W" : null, "PoE Total") : ""}
+        ${sysCfg.firmware ? makeBox(textOf("firmware", fw), "Firmware") : ""}
+        ${sysCfg.custom ? makeBox(textOf("custom", customVal), this._config.custom_text) : ""}
       `.trim();
     }
     else {
@@ -671,7 +697,7 @@ class SwitchPortCardPro extends HTMLElement {
     // gauge
     const gauge = this.shadowRoot.getElementById("gauge");
     const fill = this.shadowRoot.getElementById("fill");
-    if (this._config.show_total_bandwidth !== false && bw?.state) {
+    if (this._config.show_total_bandwidth !== false && stateOrNull(bw) !== null && !isNaN(Number(bw.state))) {
       gauge.style.display = "block";
 
       let val = Number(bw.state);
@@ -955,14 +981,14 @@ class SwitchPortCardPro extends HTMLElement {
 
         div.innerHTML = `
           <div class="row1">
-            <span class="vlan-dot" style="background:${this._vlanColor(vlan)}"></span>
+            <span class="vlan-dot" style="background:${escapeHtml(this._vlanColor(vlan))}"></span>
             <span class="port-num">${i}</span>
             <span class="port-direction">${portDirectionDisplay}</span>
           </div>
 
-          ${row2Content !== null ? `<div class="port-row">${row2Content}</div>` : ``}
+          ${row2Content !== null ? `<div class="port-row">${escapeHtml(row2Content)}</div>` : ``}
 
-          ${hasRow3 && row3Content !== null ? `<div class="port-row">${row3Content}</div>` : ``}
+          ${hasRow3 && row3Content !== null ? `<div class="port-row">${escapeHtml(row3Content)}</div>` : ``}
 
           ${poeEnabled ? '<div class="poe-indicator">P</div>' : ''}
         `;
@@ -1097,11 +1123,11 @@ class SwitchPortCardProEditor extends HTMLElement {
         }
       </style>
       <div style="padding:16px">
-        <div class="row"><label>Title</label><input type="text" data-key="name" value="${this._config.name||''}"></div>
+        <div class="row"><label>Title</label><input type="text" data-key="name" value="${escapeHtml(this._config.name||'')}"></div>
         <div class="row"><label>Device</label>
           <select data-key="device">
             <option value="">-- Select switch --</option>
-            ${deviceList.map(d=>`<option value="${d.id}" ${d.id===this._config.device?'selected':''}>${d.name}</option>`).join('')}
+            ${deviceList.map(d=>`<option value="${escapeHtml(d.id)}" ${d.id===this._config.device?'selected':''}>${escapeHtml(d.name)}</option>`).join('')}
           </select>
         </div>
         <div class="row-group">
@@ -1110,8 +1136,8 @@ class SwitchPortCardProEditor extends HTMLElement {
             <div class="field"><label>Bandwidth(Gbps)</label><input type="number" step="10" data-key="max_bandwidth_gbps" value="${this._config.max_bandwidth_gbps || 100}"></div>
         </div>
         <div class="row-group-2">
-          <div class="field"><label>Custom system value text</label><input type="text" data-key="custom_text" value="${this._config.custom_text||'Custom'}"></div>
-          <div class="field"><label>Custom port value text</label><input type="text" data-key="custom_port_text" value="${this._config.custom_port_text || 'Custom Port'}"></div>
+          <div class="field"><label>Custom system value text</label><input type="text" data-key="custom_text" value="${escapeHtml(this._config.custom_text||'Custom')}"></div>
+          <div class="field"><label>Custom port value text</label><input type="text" data-key="custom_port_text" value="${escapeHtml(this._config.custom_port_text || 'Custom Port')}"></div>
         </div>
         <div class="row-group-2">
           <div class="field">
@@ -1162,7 +1188,7 @@ class SwitchPortCardProEditor extends HTMLElement {
             type="text"
             data-key="card_background_color"
             placeholder="rgba(23, 22, 22, 0.4)"
-            value="${this._config.card_background_color || ''}">
+            value="${escapeHtml(this._config.card_background_color || '')}">
         </div>
         <div class="checkbox-row">
           <ha-checkbox data-key="show_total_bandwidth" ${this._config.show_total_bandwidth!==false ? 'checked':''}></ha-checkbox>
@@ -1211,25 +1237,25 @@ class SwitchPortCardProEditor extends HTMLElement {
         </div>
         <div class="row-group">
           <div class="field"><label>CPU Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_cpu" data-key="system_box_overrides.cpu" value="${this._config.system_box_overrides?.cpu || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_cpu" data-key="system_box_overrides.cpu" value="${escapeHtml(this._config.system_box_overrides?.cpu || '')}">
           </div>
           <div class="field"><label>Memory Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_memory" data-key="system_box_overrides.memory" value="${this._config.system_box_overrides?.memory || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_memory" data-key="system_box_overrides.memory" value="${escapeHtml(this._config.system_box_overrides?.memory || '')}">
           </div>
           <div class="field"><label>Uptime Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_uptime" data-key="system_box_overrides.uptime" value="${this._config.system_box_overrides?.uptime || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_uptime" data-key="system_box_overrides.uptime" value="${escapeHtml(this._config.system_box_overrides?.uptime || '')}">
           </div>
           <div class="field"><label>Hostname Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_hostname" data-key="system_box_overrides.hostname" value="${this._config.system_box_overrides?.hostname || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_hostname" data-key="system_box_overrides.hostname" value="${escapeHtml(this._config.system_box_overrides?.hostname || '')}">
           </div>
           <div class="field"><label>PoE Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_poe" data-key="system_box_overrides.poe" value="${this._config.system_box_overrides?.poe || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_poe" data-key="system_box_overrides.poe" value="${escapeHtml(this._config.system_box_overrides?.poe || '')}">
           </div>
           <div class="field"><label>Firmware Override</label>
-            <input type="text" placeholder="e.g. sensor.switch_firmware" data-key="system_box_overrides.firmware" value="${this._config.system_box_overrides?.firmware || ''}">
+            <input type="text" placeholder="e.g. sensor.switch_firmware" data-key="system_box_overrides.firmware" value="${escapeHtml(this._config.system_box_overrides?.firmware || '')}">
           </div>
           <div class="field"><label>Custom Override</label>
-            <input type="text" placeholder="e.g. sensor.my_custom" data-key="system_box_overrides.custom" value="${this._config.system_box_overrides?.custom || ''}">
+            <input type="text" placeholder="e.g. sensor.my_custom" data-key="system_box_overrides.custom" value="${escapeHtml(this._config.system_box_overrides?.custom || '')}">
           </div>
         </div>
 
