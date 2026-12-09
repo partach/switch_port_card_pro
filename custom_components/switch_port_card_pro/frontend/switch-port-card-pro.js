@@ -404,7 +404,8 @@ class SwitchPortCardPro extends HTMLElement {
         .compact .port.font-xlarge .port-row { font-size: 0.68em !important; }
 
         .poe-indicator{position:absolute;top:4px;right:6px;font-size:0.7em;font-weight:bold;color:#00ff00;text-shadow:0 0 4px #000}
-        .poe-indicator.poe-off{color:#9e9e9e;text-decoration:line-through}
+        .poe-indicator.poe-off{color:#fff;background:#e53935;border-radius:6px;padding:0 4px;top:3px;right:4px;font-size:0.6em;text-shadow:none;letter-spacing:0.3px}
+        .port.poe-off{outline:2px dashed #e53935;outline-offset:-2px}
 
         .compact .port{aspect-ratio:3.6/1!important;font-size:0.58em!important;padding-top:4px}
         .compact .system-grid{gap:8px;margin:8px 0 4px 0}
@@ -998,6 +999,7 @@ class SwitchPortCardPro extends HTMLElement {
         const size = this._config.port_size || "medium";
         div.classList.add(`size-${size}`);
         div.style.cursor = "pointer";
+        if (poeOff) div.classList.add("poe-off");
 
         // VLAN coloring override
         if (this._config.color_scheme === "vlan") {
@@ -1081,7 +1083,7 @@ class SwitchPortCardPro extends HTMLElement {
           ${hasRow3 && row3Content !== null ? `<div class="port-row">${escapeHtml(row3Content)}</div>` : ``}
 
           ${poeEnabled ? '<div class="poe-indicator">P</div>' : ''}
-          ${poeOff ? '<div class="poe-indicator poe-off" title="PoE off">P</div>' : ''}
+          ${poeOff ? '<div class="poe-indicator poe-off" title="PoE off">OFF</div>' : ''}
         `;
 
         container.appendChild(div);
