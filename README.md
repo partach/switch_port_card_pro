@@ -131,6 +131,23 @@ Some switches expose SNMP port status but do not publish custom port names. You 
     8: TV
 ```
 
+### Turn PoE on/off from the card (optional)
+If your switch has a Home Assistant `switch` entity per port for PoE (for example from the
+[Netgear PoE Switch](https://github.com/brianegge/homeassistant-netgear-poe) integration), the card can use it.
+Tell it where the entities are, and a tap on a port asks "are you sure?" (Home Assistant's own confirmation dialog) before it turns PoE on or off.
+A long press still opens the port details.
+```yaml
+  type: custom:switch-port-card-pro
+  ...
+  poe_switch_entity: switch.my_switch_port_{port}_poe   # {port} = port number
+  port_tap_action: poe-toggle                           # default: more-info (port details)
+  poe_protected_ports: [22, 24]                         # tap never offers PoE toggle here (uplink, router, ...)
+  row3: poe_power                                       # optional: show the PoE power (W) on the port
+```
+- Ports with a differently named entity can be set one by one with `poe_switches: { 5: switch.some_other_entity }`, this wins over the pattern.
+- The green "P" badge follows the PoE switch (crossed out grey when PoE is off) and the port tooltip shows the PoE state and watts.
+- Nothing changes unless `port_tap_action: poe-toggle` is set. The card does not need the PoE integration, any switch entity per port works.
+
 ## If auto port detection does not work
 SNMP implementations vary a lot sadly. I will try to update with specific examples shared.
 Per **default**, if the auto port detection does not work, the configuration will show **8 ports**.
