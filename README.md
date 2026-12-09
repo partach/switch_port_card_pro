@@ -145,7 +145,7 @@ A long press still opens the port details.
   row3: poe_power                                       # optional: show the PoE power (W) on the port
 ```
 - Ports with a differently named entity can be set one by one with `poe_switches: { 5: switch.some_other_entity }`, this wins over the pattern.
-- The green "P" badge follows the PoE switch (crossed out grey when PoE is off) and the port tooltip shows the PoE state and watts.
+- The green "P" badge follows the PoE switch (a red "OFF" chip and a dashed red border when PoE is off) and the port tooltip shows the PoE state and watts.
 - Nothing changes unless `port_tap_action: poe-toggle` is set. The card does not need the PoE integration, any switch entity per port works.
 
 ## If auto port detection does not work
