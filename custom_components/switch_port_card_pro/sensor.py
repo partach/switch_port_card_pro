@@ -158,7 +158,7 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         self._high_speed_ports: frozenset[int] = frozenset()
         self._high_speed_read_at = 0.0
 
-    def _parse_poe(self, raw: dict[str, str]) -> dict[int, int]:
+    def _parse_poe(self, raw: dict[str, str], kind: str = "power") -> dict[int, int]:
         """Map PoE table values to ifIndex.
 
         Two candidate mappings are built:
@@ -173,8 +173,10 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         legacy: dict[int, int] = {}
         for oid, val in raw.items():
             parts = oid.split(".")
+            value = _poe_value(val, kind)
+            if value is None:
+                continue
             try:
-                value = int(val)
                 legacy[int(parts[-1])] = value
             except (ValueError, IndexError):
                 continue
@@ -467,8 +469,8 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         speed = parse(walk_map.get("speed", {}))
         name = parse(walk_map.get("name", {}), int_val=False)
         vlan = parse(walk_map.get("vlan", {}))
-        poe_power = self._parse_poe(walk_map.get("poe_power", {}))
-        poe_status = self._parse_poe(walk_map.get("poe_status", {}))
+        poe_power = self._parse_poe(walk_map.get("poe_power", {}), "power")
+        poe_status = self._parse_poe(walk_map.get("poe_status", {}), "status")
         port_custom = parse(walk_map.get("port_custom", {}))
 
         if "hc_rx" in oids and (rx or tx):
@@ -592,6 +594,28 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
 def _device_manufacturer(coordinator: SwitchPortCoordinator) -> str:
     manufacturer = getattr(coordinator, "manufacturer", None)
     return manufacturer if manufacturer and manufacturer != "Unknown" else "Generic SNMP"
+
+
+def _poe_value(val: Any, kind: str) -> int | None:
+    """Normalise one PoE table value to the integers the coordinator uses.
+
+    Integers pass through unchanged. Some switches (e.g. D-Link DGS-1210)
+    return strings instead: power as decimal watts ("4.4" -> 4400 mW) and
+    status as text ("POWER ON" -> 1, other text -> 0).
+    """
+    text = str(val).strip().strip('"').strip()
+    try:
+        return int(text)
+    except (ValueError, TypeError):
+        pass
+    if kind == "power":
+        try:
+            return int(round(float(text) * 1000))
+        except (ValueError, TypeError):
+            return None
+    if not text:
+        return None
+    return 1 if text.upper() in ("POWER ON", "ON", "DELIVERING", "DELIVERINGPOWER") else 0
 
 
 def _to_float(value: Any) -> float | None:
