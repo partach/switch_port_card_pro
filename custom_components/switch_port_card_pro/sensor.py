@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass
@@ -83,6 +84,54 @@ def _oid_is(oid: str, base: str) -> bool:
 # POWER-ETHERNET-MIB pethPsePortDetectionStatus: 3 = deliveringPower
 _PETH_DETECTION_STATUS_OID = "1.3.6.1.2.1.105.1.1.1.6"
 
+
+def _clean_snmp_text(val: Any) -> str:
+    """An SNMP value as plain text, without surrounding quotes or spaces."""
+    return str(val).strip().strip('"').strip()
+
+
+def _poe_power_mw(raw: dict[str, str]) -> dict[str, int]:
+    """Read a PoE power table as {oid: milliwatts}.
+
+    Most switches report integer milliwatts. Some (e.g. D-Link DGS-1210,
+    poePortPower) report a text in watts with a decimal: "0.0", "4.4", "21.8".
+    The unit is decided for the whole table, so a port reading "5" in a table
+    that otherwise reads "4.4" is 5 W and not 5 mW. Values that are not a
+    finite number are skipped.
+    """
+    texts = {oid: _clean_snmp_text(val) for oid, val in raw.items()}
+    in_watts = any(re.fullmatch(r"-?\d*\.\d+", text) for text in texts.values())
+    out: dict[str, int] = {}
+    for oid, text in texts.items():
+        try:
+            number = float(text)
+        except ValueError:
+            continue
+        if not math.isfinite(number):
+            continue
+        out[oid] = round(number * 1000) if in_watts else int(number)
+    return out
+
+
+def _poe_status_value(val: Any) -> int | None:
+    """Read one PoE status value.
+
+    Numbers are kept as they are (vendor codes, or pethPsePortDetectionStatus).
+    Text (e.g. D-Link poePortStatus "POWER ON" / "POWER OFF") becomes 1 when the
+    port is powering and 0 otherwise; 1 counts as enabled in _poe_enabled.
+    """
+    text = _clean_snmp_text(val)
+    try:
+        return int(text)
+    except ValueError:
+        pass
+    words = re.findall(r"[a-z]+", text.lower())
+    if not words:
+        return None
+    joined = "".join(words)
+    powering = words[0] == "on" or joined.startswith(("poweron", "delivering"))
+    return 1 if powering else 0
+
 # Home Assistant limits entity states to 255 characters.
 _MAX_STATE_LEN = 255
 
@@ -158,8 +207,10 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         self._high_speed_ports: frozenset[int] = frozenset()
         self._high_speed_read_at = 0.0
 
-    def _parse_poe(self, raw: dict[str, str]) -> dict[int, int]:
+    def _parse_poe(self, raw: dict[str, str], kind: str = "power") -> dict[int, int]:
         """Map PoE table values to ifIndex.
+
+        kind "power" gives milliwatts, "status" a number (see _poe_status_value).
 
         Two candidate mappings are built:
         - legacy: last OID component used as ifIndex (previous behaviour);
@@ -169,12 +220,19 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         The mapping that covers more discovered ports wins; on a tie the legacy
         mapping is kept so existing setups do not change.
         """
+        if kind == "power":
+            values = _poe_power_mw(raw)
+        else:
+            values = {
+                oid: value for oid, value in ((oid, _poe_status_value(val)) for oid, val in raw.items())
+                if value is not None
+            }
+
         by_group_port: dict[tuple[int, int], int] = {}
         legacy: dict[int, int] = {}
-        for oid, val in raw.items():
+        for oid, value in values.items():
             parts = oid.split(".")
             try:
-                value = int(val)
                 legacy[int(parts[-1])] = value
             except (ValueError, IndexError):
                 continue
@@ -467,8 +525,8 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         speed = parse(walk_map.get("speed", {}))
         name = parse(walk_map.get("name", {}), int_val=False)
         vlan = parse(walk_map.get("vlan", {}))
-        poe_power = self._parse_poe(walk_map.get("poe_power", {}))
-        poe_status = self._parse_poe(walk_map.get("poe_status", {}))
+        poe_power = self._parse_poe(walk_map.get("poe_power", {}), "power")
+        poe_status = self._parse_poe(walk_map.get("poe_status", {}), "status")
         port_custom = parse(walk_map.get("port_custom", {}))
 
         if "hc_rx" in oids and (rx or tx):
