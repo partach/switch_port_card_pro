@@ -20,6 +20,14 @@ const DEFAULT_CONFIG = {
   hide_unused_port: false,
   hide_unused_port_hours: 24,
   port_name_overrides: {},
+  // PoE control: a switch entity per port, as a pattern ("{port}" is the port
+  // number) and/or an explicit map { 5: "switch.my_port_5_poe" } that wins.
+  poe_switch_entity: "",
+  poe_switches: {},
+  // What a tap on a port does: "more-info" (port details) or "poe-toggle"
+  // (asks to turn the port's PoE on/off). A long press always opens the details.
+  port_tap_action: "more-info",
+  poe_protected_ports: [],  // never offered for a quick PoE toggle
   layout_mode: "linear",  // Options: "linear" (default), "even_top", "odd_top"
   truncate_text: true,
   theme_safe_colors: true,  // not used for now
@@ -89,6 +97,10 @@ class SwitchPortCardPro extends HTMLElement {
     Object.values(this._config.system_box_overrides || {}).forEach((id) => {
       if (id) watched[`override:${id}`] = hass.states[id];
     });
+    for (let i = 1; i <= (this._config.total_ports || 8); i++) {
+      const id = this._poeSwitchId(i);
+      if (id) watched[`poe:${id}`] = hass.states[id];
+    }
     const previous = this._renderedEntities;
     const now = Date.now();
     const keys = Object.keys(watched);
@@ -392,6 +404,8 @@ class SwitchPortCardPro extends HTMLElement {
         .compact .port.font-xlarge .port-row { font-size: 0.68em !important; }
 
         .poe-indicator{position:absolute;top:4px;right:6px;font-size:0.7em;font-weight:bold;color:#00ff00;text-shadow:0 0 4px #000}
+        .poe-indicator.poe-off{color:#fff;background:#e53935;border-radius:6px;padding:0 4px;top:3px;right:4px;font-size:0.6em;text-shadow:none;letter-spacing:0.3px}
+        .port.poe-off{outline:2px dashed #e53935;outline-offset:-2px}
 
         .compact .port{aspect-ratio:3.6/1!important;font-size:0.58em!important;padding-top:4px}
         .compact .system-grid{gap:8px;margin:8px 0 4px 0}
@@ -568,6 +582,52 @@ class SwitchPortCardPro extends HTMLElement {
           <span class="system-value">${data.custom || '--'}</span>
         </div>` : ''}
     </div>`;
+  }
+
+  // Entity id of the PoE switch for a port, or "" when none is configured.
+  _poeSwitchId(port) {
+    const map = this._config.poe_switches || {};
+    const explicit = map[port] ?? map[String(port)];
+    if (explicit) return explicit;
+    const pattern = this._config.poe_switch_entity || "";
+    return pattern ? pattern.replace(/\{port\}/g, String(port)) : "";
+  }
+
+  _isPoeProtected(port) {
+    const list = this._config.poe_protected_ports || [];
+    return list.map(Number).includes(Number(port));
+  }
+
+  // Ask Home Assistant (its own confirmation dialog) to turn the port's PoE
+  // on or off. Returns false when the port has no usable PoE switch.
+  _askPoeToggle(port, portName) {
+    const id = this._poeSwitchId(port);
+    const poe = id ? this._hass?.states[id] : undefined;
+    if (!poe || poe.state === "unavailable" || poe.state === "unknown") return false;
+    const turnOff = poe.state === "on";
+    const watts = parseFloat(poe.attributes?.power_watts);
+    const label = portName && portName !== `Port ${port}` ? `port ${port} (${portName})` : `port ${port}`;
+    const text = turnOff
+      ? `This will turn PoE OFF on ${label}: the device it powers` +
+        (watts > 0 ? ` (now drawing ${watts.toFixed(1)} W)` : "") + ` will lose power. Are you sure?`
+      : `This will turn PoE ON on ${label}. Are you sure?`;
+    this.dispatchEvent(new CustomEvent("hass-action", {
+      bubbles: true,
+      composed: true,
+      detail: {
+        action: "tap",
+        config: {
+          entity: id,
+          tap_action: {
+            action: "perform-action",
+            perform_action: turnOff ? "switch.turn_off" : "switch.turn_on",
+            target: { entity_id: id },
+            confirmation: { text },
+          },
+        },
+      },
+    }));
+    return true;
   }
 
   _showEntityDetails(entityId) {
@@ -775,6 +835,11 @@ class SwitchPortCardPro extends HTMLElement {
         case "vlan_id":
         case "vlan":
           return ctx.vlan ? `VLAN ${ctx.vlan}` : '\u00A0';
+        case "poe_power":
+        case "poe":
+          if (!ctx.poe) return '\u00A0';
+          if (ctx.poe.state === "off") return "PoE off";
+          return Number.isFinite(ctx.poeWatts) ? `${ctx.poeWatts.toFixed(1)} W` : '\u00A0';
         default:
           return '\u00A0';
       }
@@ -851,7 +916,12 @@ class SwitchPortCardPro extends HTMLElement {
         const speedMbps = Math.round((ent.attributes?.speed_bps || 0) / 1e6) || 0;
         const name = this._resolvePortName(i, ent);
         const vlan = ent.attributes?.vlan_id;
-        const poeEnabled = ent.attributes?.poe_enabled === true;
+        const poeId = this._poeSwitchId(i);
+        const poe = poeId ? this._hass.states[poeId] : undefined;
+        const poeWatts = poe ? parseFloat(poe.attributes?.power_watts) : NaN;
+        // With a PoE switch configured, its state drives the "P" badge.
+        const poeEnabled = poe ? poe.state === "on" : ent.attributes?.poe_enabled === true;
+        const poeOff = poe ? poe.state === "off" : false;
         const ifDescr = ent.attributes?.interface || "";
         const port_custom = ent.attributes?.custom || "";
 
@@ -929,6 +999,7 @@ class SwitchPortCardPro extends HTMLElement {
         const size = this._config.port_size || "medium";
         div.classList.add(`size-${size}`);
         div.style.cursor = "pointer";
+        if (poeOff) div.classList.add("poe-off");
 
         // VLAN coloring override
         if (this._config.color_scheme === "vlan") {
@@ -953,7 +1024,9 @@ class SwitchPortCardPro extends HTMLElement {
           port_custom,
           name,
           ifDescr,
-          vlan
+          vlan,
+          poe,
+          poeWatts
         };
 
         const row2Content = renderRowContent(this._config.row2, ctx, isOn);
@@ -969,12 +1042,31 @@ class SwitchPortCardPro extends HTMLElement {
           `\nRX: ${(rxBps / 1e6).toFixed(2)} Mb/s` +
           `\nTX: ${(txBps / 1e6).toFixed(2)} Mb/s` +
           (port_custom ? `\n${this._config.custom_port_text}: ${port_custom}` : "") +
+          (poe ? `\nPoE: ${poe.state.toUpperCase()}` +
+            (Number.isFinite(poeWatts) ? `, ${poeWatts.toFixed(1)} W` : "") +
+            (poe.attributes?.detection_status ? ` (${poe.attributes.detection_status})` : "") : "") +
           `\n${lastSeen}`;
 
+        const showDetails = () => this._showEntityDetails(this._entities[`port_${i}_status`]?.entity_id);
+        const poeTap = this._config.port_tap_action === "poe-toggle" && !!poe && !this._isPoeProtected(i);
+        let holdTimer = null;
+        let held = false;
+        if (poeTap) {
+          // Long press keeps the port details reachable.
+          div.addEventListener("pointerdown", () => {
+            held = false;
+            clearTimeout(holdTimer);
+            holdTimer = setTimeout(() => { held = true; showDetails(); }, 500);
+          });
+          ["pointerup", "pointerleave", "pointercancel"].forEach((evt) =>
+            div.addEventListener(evt, () => clearTimeout(holdTimer)));
+          div.addEventListener("contextmenu", (ev) => ev.preventDefault());
+        }
         div.onclick = (ev) => {
           ev.stopPropagation();
-          const entityId = this._entities[`port_${i}_status`]?.entity_id;
-          this._showEntityDetails(entityId);
+          if (held) { held = false; return; }
+          if (poeTap && this._askPoeToggle(i, name)) return;
+          showDetails();
         };
 
         div.classList.toggle("no-row3", !hasRow3);
@@ -991,6 +1083,7 @@ class SwitchPortCardPro extends HTMLElement {
           ${hasRow3 && row3Content !== null ? `<div class="port-row">${escapeHtml(row3Content)}</div>` : ``}
 
           ${poeEnabled ? '<div class="poe-indicator">P</div>' : ''}
+          ${poeOff ? '<div class="poe-indicator poe-off" title="PoE off">OFF</div>' : ''}
         `;
 
         container.appendChild(div);
@@ -1077,7 +1170,8 @@ class SwitchPortCardProEditor extends HTMLElement {
       { val: "port_custom", label: "Custom Port Value" },
       { val: "name",       label: "Port Name" },
       { val: "interface",  label: "Interface" },
-      { val: "vlan_id",    label: "VLAN ID" }
+      { val: "vlan_id",    label: "VLAN ID" },
+      { val: "poe_power",  label: "PoE Power (W)" }
     ];
 
     const makeOptions = (selected) => rowOptions.map(o => `<option value="${o.val}" ${o.val===selected?'selected':''}>${o.label}</option>`).join('');
@@ -1259,6 +1353,22 @@ class SwitchPortCardProEditor extends HTMLElement {
           </div>
         </div>
 
+        <div class="row"><label>PoE switch entity (pattern, {port} = port number)</label>
+          <input type="text" placeholder="e.g. switch.my_switch_port_{port}_poe" data-key="poe_switch_entity" value="${escapeHtml(this._config.poe_switch_entity || '')}">
+        </div>
+        <div class="row-group-2">
+          <div class="field">
+            <label>Port tap action</label>
+            <select data-key="port_tap_action">
+              <option value="more-info" ${this._config.port_tap_action !== "poe-toggle" ? "selected" : ""}>Port details</option>
+              <option value="poe-toggle" ${this._config.port_tap_action === "poe-toggle" ? "selected" : ""}>Toggle PoE (asks first)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Protected ports (no PoE toggle, comma separated)</label>
+            <input type="text" placeholder="e.g. 1,24" data-key="poe_protected_ports" value="${escapeHtml((this._config.poe_protected_ports || []).join(','))}">
+          </div>
+        </div>
         <div class="checkbox-row">
           <ha-checkbox data-key="show_port_type_labels" ${this._config.show_port_type_labels !== false ? 'checked' : ''}></ha-checkbox>
           <span class="checkbox-label">Show Port Section Title (Copper/Fiber)</span>
@@ -1281,7 +1391,10 @@ class SwitchPortCardProEditor extends HTMLElement {
     this.querySelectorAll("[data-key]").forEach(el => {
       el.addEventListener("change", () => {
         const key = el.dataset.key;
-        const value = el.tagName === "HA-CHECKBOX" ? el.checked : el.value;
+        let value = el.tagName === "HA-CHECKBOX" ? el.checked : el.value;
+        if (key === "poe_protected_ports") {
+          value = String(value).split(/[\s,]+/).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+        }
 
         const newConfig = structuredClone(this._config);
         setDeep(newConfig, key, value);
