@@ -589,7 +589,16 @@ def _is_virtual_interface(descr_lower: str) -> bool:
         r'\bveth\b', r'\bbridge\b', r'\bvirtual\b', r'\bnull\b',
         r'\bsit\b', r'\bipip\b', r'\bbcmsw\b', r'\bspu\b'
     ]
-    return any(re.search(pattern, descr_lower) for pattern in exact_word_bad)
+    if any(re.search(pattern, descr_lower) for pattern in exact_word_bad):
+        return True
+
+    # The same Linux names with a number, which the exact-word patterns above
+    # miss: Wi-Fi radios (wlan0, ath0, wl0.1), bridges, bonds, container links.
+    if re.search(r'\b(?:wlan|ath|wifi|wl|br|bond|dummy)\d', descr_lower) or re.search(r'\bveth', descr_lower):
+        return True
+
+    # VLAN sub-interface of a physical port (eth0.100, lan1.20), not a port itself
+    return bool(re.match(r'^(?:eth|lan|wan)\d+\.\d+$', descr_lower))
 
 
 def _is_physical_interface(descr_lower: str, descr_clean: str, if_index: int) -> bool:

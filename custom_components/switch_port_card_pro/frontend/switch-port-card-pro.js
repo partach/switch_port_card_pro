@@ -57,6 +57,59 @@ const stateOrNull = (entity) => {
   return state == null || state === "unknown" || state === "unavailable" || state === "" ? null : state;
 };
 
+const DOMAIN = "switch_port_card_pro";
+
+// What follows the device part in the integration's entity IDs
+// ("sensor.<device>_<suffix>"), current and earlier names. Matched in full, so
+// a switch named "sw" does not pick up the entities of "sw_core", and a card
+// never shows another integration's CPU or firmware sensor.
+const ENTITY_SUFFIXES = {
+  bandwidth: /^total_bandwidth(?:_mbps)?(?:_\d+)?$/,
+  cpu: /^(?:system_cpu|cpu_usage)(?:_\d+)?$/,
+  memory: /^(?:system_memory|memory_usage)(?:_\d+)?$/,
+  uptime: /^(?:system_)?uptime(?:_\d+)?$/,
+  hostname: /^(?:system_)?hostname(?:_\d+)?$/,
+  total_poe: /^total_poe(?:_power)?(?:_\d+)?$/,
+  custom_value: /^custom_value(?:_\d+)?$/,
+  firmware: /^firmware(?:_\d+)?$/,
+};
+const PORT_SUFFIX = /^port_(\d+)_status(?:_\d+)?$/;
+
+// Key under which the card keeps an entity ("cpu", "port_3_status", ...), or null.
+const classifySuffix = (suffix) => {
+  const port = suffix.match(PORT_SUFFIX);
+  if (port) return `port_${Number(port[1])}_status`;
+  return Object.keys(ENTITY_SUFFIXES).find((key) => ENTITY_SUFFIXES[key].test(suffix)) || null;
+};
+
+// "sensor.sw_core_port_1_status" -> "sensor.sw_core_"; null if it is not one of ours.
+const devicePrefixOf = (entityId) => {
+  for (let i = entityId.indexOf("_"); i !== -1; i = entityId.indexOf("_", i + 1)) {
+    if (classifySuffix(entityId.slice(i + 1))) return entityId.slice(0, i + 1);
+  }
+  return null;
+};
+
+// False only when the entity registry says another integration owns the entity.
+const isOwnEntity = (hass, entityId) => {
+  const platform = hass.entities?.[entityId]?.platform;
+  return !platform || platform === DOMAIN;
+};
+
+// Factor from each unit Home Assistant offers for a data rate to Mbit/s.
+const RATE_TO_MBPS = {
+  "bit/s": 1e-6, "kbit/s": 1e-3, "Mbit/s": 1, "Gbit/s": 1e3,
+  "B/s": 8e-6, "kB/s": 8e-3, "MB/s": 8, "GB/s": 8e3,
+  "KiB/s": 8 * 1024 / 1e6, "MiB/s": 8 * 1024 ** 2 / 1e6, "GiB/s": 8 * 1024 ** 3 / 1e6,
+};
+
+// Total bandwidth in Mbit/s, whatever unit the sensor is set to; null without a value.
+const bandwidthMbps = (entity) => {
+  const state = stateOrNull(entity);
+  if (state === null || isNaN(Number(state))) return null;
+  return Number(state) * (RATE_TO_MBPS[entity.attributes?.unit_of_measurement] ?? 1);
+};
+
 class SwitchPortCardPro extends HTMLElement {
   constructor() {
     super();
@@ -79,6 +132,9 @@ class SwitchPortCardPro extends HTMLElement {
     this._config = {
       ...DEFAULT_CONFIG,
       ...config,
+      // A config that sets only some boxes keeps the defaults for the others.
+      system_boxes: { ...DEFAULT_CONFIG.system_boxes, ...(config.system_boxes || {}) },
+      system_box_overrides: { ...DEFAULT_CONFIG.system_box_overrides, ...(config.system_box_overrides || {}) },
     };
     this._renderedEntities = null;  // config changed: render on the next update
   }
@@ -127,49 +183,36 @@ class SwitchPortCardPro extends HTMLElement {
     this._render();
   }
 
+  // Entity-ID prefix of the switch this card shows ("sensor.sw_"), or null.
+  _devicePrefix(hass) {
+    const { device, entity } = this._config;
+    if (device) return device.endsWith("_") ? device : device + "_";
+    if (entity) return devicePrefixOf(entity);
+    // No switch chosen: show the first one of this integration.
+    const bandwidthIds = Object.keys(hass.states)
+      .filter((id) => id.includes("_total_bandwidth") && isOwnEntity(hass, id))
+      .sort();
+    for (const id of bandwidthIds) {
+      const prefix = devicePrefixOf(id);
+      if (prefix && classifySuffix(id.slice(prefix.length)) === "bandwidth") return prefix;
+    }
+    return null;
+  }
+
   _collectEntities(hass) {
     const entities = {};
     if (!this._config) return entities;
 
-    let searchEntities = [];
+    const prefix = this._devicePrefix(hass);
+    if (!prefix) return entities;
 
-    if (this._config.device) {
-      const prefix = this._config.device.endsWith('_') ? this._config.device : this._config.device + "_";
-      searchEntities = Object.keys(hass.states).filter(id => id.startsWith(prefix));
-    }
-
-    if (searchEntities.length === 0 && this._config.entity) {
-      const parts = this._config.entity.split("_total_bandwidth");
-      if (parts.length > 1) {
-        const prefix = parts[0] + "_";
-        searchEntities = Object.keys(hass.states).filter(id => id.startsWith(prefix));
-      } else {
-        searchEntities = [this._config.entity];
-      }
-    }
-
-    if (searchEntities.length === 0) {
-      searchEntities = Object.keys(hass.states);
-    }
-
-    searchEntities.forEach(id => {
-      if (typeof id !== "string") return;
-      const e = hass.states[id];
-      if (!e) return;
-
-      if (id.includes("_total_bandwidth")) entities.bandwidth = e;
-      else if (id.includes("_system_cpu") || id.includes("cpu_usage")) entities.cpu = e;
-      else if (id.includes("_system_memory") || id.includes("memory_usage")) entities.memory = e;
-      else if (id.includes("_system_uptime") || id.includes("uptime")) entities.uptime = e;
-      else if (id.includes("_system_hostname") || id.includes("hostname")) entities.hostname = e;
-      else if (id.includes("_total_poe") || id.includes("total_poe")) entities.total_poe = e;
-      else if (id.includes("_custom_value") || id.includes("custom_value")) entities.custom_value = e;
-      else if (id.includes("_firmware") || id.includes("firmware")) entities.firmware = e;
-      else if (id.includes("_port_") && id.includes("_status")) {
-        const m = id.match(/_port_(\d+)_status/);
-        if (m) entities[`port_${m[1]}_status`] = e;
-      }
-    });
+    Object.keys(hass.states)
+      .filter((id) => id.startsWith(prefix))
+      .sort()  // "cpu_usage" before a duplicate "cpu_usage_2": the first one is kept
+      .forEach((id) => {
+        const key = classifySuffix(id.slice(prefix.length));
+        if (key && !(key in entities)) entities[key] = hass.states[id];
+      });
 
     return entities;
   }
@@ -208,11 +251,14 @@ class SwitchPortCardPro extends HTMLElement {
           height: 0 !important;
         }
         .gauge-fill {
+          height: 100%;  /* without it the bar is 0px high and never shows */
           background: linear-gradient(90deg, 
             var(--label-badge-green, #4caf50),
             var(--label-badge-yellow, #ff9800) 50%,
             var(--label-badge-red, #f44336)
           );
+          background-size: 300% 100%;
+          transition: background-position .8s ease;
         }
         .section-label{font-size:0.9em;font-weight:600;color:var(--secondary-text-color);margin:2px 0 4px;text-align:center;width:100%}
         .ports-grid {
@@ -432,6 +478,10 @@ class SwitchPortCardPro extends HTMLElement {
         /* VLAN MODE */
         .vlan-colored { transition: none; }
 
+        #no-data { display: none; padding: 12px; color: var(--label-badge-red, #f44336); font-weight: 600; }
+        ha-card.no-data > #no-data { display: block; }
+        ha-card.no-data > :not(#no-data) { display: none !important; }
+
         ha-card {
           background: ${this._config.card_background_color 
             ? this._config.card_background_color 
@@ -443,6 +493,7 @@ class SwitchPortCardPro extends HTMLElement {
         }
       </style>
       <ha-card>
+        <div id="no-data">No data — check integration</div>
         <div class="header">
           <span id="title">Switch</span>
           <button class="scheme-cycle-button" id="scheme-button">${this._config.color_scheme}</button>
@@ -526,50 +577,6 @@ class SwitchPortCardPro extends HTMLElement {
     return attributeName || `Port ${portNumber}`;
   }
 
-  _renderSystemInfo() {
-  const show = this._config.system_boxes || {};
-  const data = this._systemData || {};
-
-  return html`
-    <div class="system-tray">
-      ${show.cpu ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.cpu?.entity_id)}>
-          <span class="system-label">CPU</span>
-          <span class="system-value">${data.cpu || '--'}</span>
-        </div>` : ''}
-      ${show.memory ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.memory?.entity_id)}>
-          <span class="system-label">Memory</span>
-          <span class="system-value">${data.memory || '--'}</span>
-        </div>` : ''}
-      ${show.firmware ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.firmware?.entity_id)}>
-          <span class="system-label">Firmware</span>
-          <span class="system-value">${data.firmware || '--'}</span>
-        </div>` : ''}
-      ${show.hostname ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.hostname?.entity_id)}>
-          <span class="system-label">Hostname</span>
-          <span class="system-value">${data.hostname || '--'}</span>
-        </div>` : ''}
-      ${show.uptime ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.uptime?.entity_id)}>
-          <span class="system-label">Uptime</span>
-          <span class="system-value">${data.uptime || '--'}</span>
-        </div>` : ''}
-      ${show.poe ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.total_poe?.entity_id)}>
-          <span class="system-label">PoE Total</span>
-          <span class="system-value">${data.total_poe || '--'}</span>
-        </div>` : ''}
-      ${show.custom ? html`
-        <div class="system-box" @click=${() => this._showEntityDetails(this._entities.custom_value?.entity_id)}>
-          <span class="system-label">${this._config.custom_text || 'Custom'}</span>
-          <span class="system-value">${data.custom || '--'}</span>
-        </div>` : ''}
-    </div>`;
-  }
-
   _showEntityDetails(entityId) {
     if (!entityId || !this._hass) return;
 
@@ -623,31 +630,20 @@ class SwitchPortCardPro extends HTMLElement {
     }
 
     const e = this._entities || {};
-    if (Object.keys(e).length===0) {
-      this.shadowRoot.querySelector(".header").innerHTML = `<span style="color:var(--label-badge-red)">No data — check integration</span>`;
-      return;
-    }
+    // Shown instead of the card's content, which stays in place for when the
+    // entities appear (e.g. the integration finishes loading after the dashboard).
+    const noData = Object.keys(e).length === 0;
+    this.shadowRoot.querySelector("ha-card").classList.toggle("no-data", noData);
+    if (noData) return;
 
     const bw=e.bandwidth, cpu=e.cpu, mem=e.memory, fw=e.firmware, up=e.uptime, host=e.hostname, poe=e.total_poe, customVal=e.custom_value;
 
     // Header + Bandwidth
     this.shadowRoot.getElementById("title").textContent = this._config.name || (stateOrNull(host) || "").trim() || "Switch";
+    const totalMbps = bandwidthMbps(bw);
     let bwText = "— Mbps";
-    if (stateOrNull(bw) !== null && !isNaN(Number(bw.state))) {
-      let val = Number(bw.state);
-      const u = (bw.attributes?.unit_of_measurement || "").toLowerCase();
-      let unit = "Mbps";  // default
-
-      if (u.includes("gbit") || (u.includes("mbit") && val > 1000)) {
-        val = val / 1000;
-        unit = "Gbps";
-      } else if (u.includes("bit/s") && !u.includes("mbit") && !u.includes("kbit") && !u.includes("gbit")) {
-        val = val / 1e6;
-      } else if (u.includes("kbit")) {
-        val = val / 1e3;
-      }
-
-      bwText = `${val.toFixed(1)} ${unit}`;
+    if (totalMbps !== null) {
+      bwText = totalMbps >= 1000 ? `${(totalMbps / 1000).toFixed(1)} Gbps` : `${totalMbps.toFixed(1)} Mbps`;
     }
     this.shadowRoot.getElementById("bandwidth").textContent = bwText;
 
@@ -697,23 +693,10 @@ class SwitchPortCardPro extends HTMLElement {
     // gauge
     const gauge = this.shadowRoot.getElementById("gauge");
     const fill = this.shadowRoot.getElementById("fill");
-    if (this._config.show_total_bandwidth !== false && stateOrNull(bw) !== null && !isNaN(Number(bw.state))) {
+    if (this._config.show_total_bandwidth !== false && totalMbps !== null) {
       gauge.style.display = "block";
-
-      let val = Number(bw.state);
-      const u = (bw.attributes?.unit_of_measurement || "").toLowerCase();
-      let maxInMbps = (this._config.max_bandwidth_gbps || 100) * 1000;  // default max in Mbps
-
-      if (u.includes("gbit") || (u.includes("mbit") && val > 1000)) {
-        val = val / 1000;  // now in Gbps
-        maxInMbps = this._config.max_bandwidth_gbps || 100;  // max is already in Gbps
-      } else if (u.includes("bit/s") && !u.includes("mbit") && !u.includes("kbit") && !u.includes("gbit")) {
-        val = val / 1e6;  // to Mbps
-      } else if (u.includes("kbit")) {
-        val = val / 1e3;  // to Mbps
-      }
-
-      const pct=Math.min((val/((this._config.max_bandwidth_gbps||100)*1000))*100,100);
+      const maxMbps = (Number(this._config.max_bandwidth_gbps) || 100) * 1000;
+      const pct = Math.max(0, Math.min((totalMbps / maxMbps) * 100, 100));
       fill.style.width = `${pct}%`;
       fill.style.backgroundPosition = `${pct < 50 ? 0 : (pct - 50) * 2}% 0`;
     } else gauge.style.display="none";
@@ -907,8 +890,8 @@ class SwitchPortCardPro extends HTMLElement {
               if (mbps >= 100) { speedClass = "actual-100m"; speedText = `${(mbps/1000).toFixed(1)}G`; }
               else if (mbps >= 10) { speedClass = "actual-10m"; speedText = `${mbps.toFixed(1)}M`; }
               else if (mbps >= 1) { speedClass = "actual-1m"; speedText = `${mbps.toFixed(0)}M`; }
-              else if (mbps >= 0.1) { speedClass = "actual-100k"; speedText = `${(mbps*10).toFixed(0)}K`; }
-              else if (mbps > 0.001) { speedClass = "actual-1k"; speedText = `${(mbps*100).toFixed(0)}K`; }
+              else if (mbps >= 0.1) { speedClass = "actual-100k"; speedText = `${(mbps*1000).toFixed(0)}K`; }
+              else if (mbps > 0.001) { speedClass = "actual-1k"; speedText = `${(mbps*1000).toFixed(0)}K`; }
               else { speedClass = "actual-off"; speedText = "0k"; }
               break;
 
@@ -1054,7 +1037,7 @@ class SwitchPortCardProEditor extends HTMLElement {
     const deviceList = [];
 
     Object.values(hass.states).forEach(entity => {
-      if (entity.entity_id.includes("_total_bandwidth")) {
+      if (entity.entity_id.includes("_total_bandwidth") && isOwnEntity(hass, entity.entity_id)) {
         const friendly = entity.attributes?.friendly_name || entity.entity_id;
         const name = friendly.replace(/ Total Bandwidth.*/i, '').trim();
         if (name && !seen.has(name)) {
@@ -1266,7 +1249,7 @@ class SwitchPortCardProEditor extends HTMLElement {
         <div class="checkbox-row">
           <ha-checkbox data-key="hide_unused_port" ${this._config.hide_unused_port ? 'checked' : ''}></ha-checkbox>
           <span class="checkbox-label">Hide Unused Ports</span>
-          <span class="field"><label>inactive for (>hours)</span><input type="text" data-key="hide_unused_port_hours" value="${this._config.hide_unused_port_hours || 0}">
+          <span class="field"><label>inactive for (&gt;hours)</label><input type="number" min="0" data-key="hide_unused_port_hours" value="${Number(this._config.hide_unused_port_hours) || 0}"></span>
         </div>
       </div>
     `;
@@ -1281,7 +1264,9 @@ class SwitchPortCardProEditor extends HTMLElement {
     this.querySelectorAll("[data-key]").forEach(el => {
       el.addEventListener("change", () => {
         const key = el.dataset.key;
-        const value = el.tagName === "HA-CHECKBOX" ? el.checked : el.value;
+        let value = el.tagName === "HA-CHECKBOX" ? el.checked : el.value;
+        // keep numbers as numbers in the saved config (an emptied field is left to its default)
+        if (el.type === "number" && value !== "" && !isNaN(Number(value))) value = Number(value);
 
         const newConfig = structuredClone(this._config);
         setDeep(newConfig, key, value);

@@ -8,6 +8,7 @@ import re
 import shutil
 from datetime import timedelta
 
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
@@ -46,7 +47,10 @@ PLATFORMS: list[Platform] = [Platform.SENSOR]
 # async_install_frontend_resource() copies the card into www/community/ itself,
 # so /local/community resolves with or without HACS / the Marketplace.
 CARD_FILE = "switch-port-card-pro.js"
-CARD_URL = f"/local/community/switch_port_card_pro_card/{CARD_FILE}"
+CARD_DIR = "switch_port_card_pro_card"  # legacy naming
+CARD_DIR_URL = f"/local/community/{CARD_DIR}"
+CARD_URL = f"{CARD_DIR_URL}/{CARD_FILE}"
+CARD_SERVED_KEY = f"{DOMAIN}_card_served"
 
 # Home Assistant cancels config entry setups still running when its startup
 # stage times out (300 s for all integrations together). Port discovery is
@@ -62,7 +66,7 @@ async def async_install_frontend_resource(hass: HomeAssistant):
         source_path = hass.config.path("custom_components", DOMAIN, "frontend", "switch-port-card-pro.js")
         
         # Target path: www/community/switch_port_card_pro/
-        target_dir = hass.config.path("www", "community", "switch_port_card_pro_card") # legacy naming
+        target_dir = hass.config.path("www", "community", CARD_DIR)
         target_path = os.path.join(target_dir, "switch-port-card-pro.js")
 
         try:
@@ -89,6 +93,31 @@ async def async_install_frontend_resource(hass: HomeAssistant):
 
     # Offload the blocking file operations to the executor thread
     await hass.async_add_executor_job(install)
+
+async def async_serve_card_without_local(hass: HomeAssistant) -> None:
+    """Serve the card folder ourselves when Home Assistant does not serve /local.
+
+    Home Assistant only serves /local if the www folder existed when it
+    started. On an installation without one, the folder created above would
+    answer 404 until the next restart, and the card would not load.
+    """
+    if hass.data.get(CARD_SERVED_KEY):
+        return
+    http = getattr(hass, "http", None)
+    if http is None:
+        return
+    try:
+        if any(getattr(resource, "canonical", None) == "/local" for resource in http.app.router.resources()):
+            return
+        await http.async_register_static_paths(
+            [StaticPathConfig(CARD_DIR_URL, hass.config.path("www", "community", CARD_DIR), False)]
+        )
+    except Exception as err:  # noqa: BLE001 - serving the card is optional; never block setup
+        _LOGGER.warning("Could not serve the card from %s: %s", CARD_DIR_URL, err)
+        return
+    hass.data[CARD_SERVED_KEY] = True
+    _LOGGER.debug("www/ did not exist at startup: serving the card from %s", CARD_DIR_URL)
+
 
 def _is_card_resource(url: str) -> bool:
     """Return True if a Lovelace resource URL points at our card.
@@ -221,6 +250,24 @@ def _migrate_host_ids(hass: HomeAssistant, entry: ConfigEntry, host: str) -> Non
             _LOGGER.warning("Could not move device %s to host %s: %s", device.id, host, err)
 
 
+def _remove_deselected_port_entities(
+    hass: HomeAssistant, entry: ConfigEntry, host: str, ports: list[int]
+) -> None:
+    """Remove the sensors of ports that are no longer selected in the options.
+
+    Otherwise they stay in the entity registry for good, shown as unavailable.
+    """
+    port_re = re.compile(rf"^{re.escape(f'{entry.entry_id}_{host}')}_port_(\d+)_status$")
+    selected = {int(port) for port in ports}
+
+    ent_reg = er.async_get(hass)
+    for reg_entry in er.async_entries_for_config_entry(ent_reg, entry.entry_id):
+        m = port_re.match(reg_entry.unique_id)
+        if m and int(m.group(1)) not in selected:
+            ent_reg.async_remove(reg_entry.entity_id)
+            _LOGGER.info("Removed %s: port %s is no longer selected", reg_entry.entity_id, m.group(1))
+
+
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Migrate old config entries."""
     if entry.version > 1:
@@ -256,6 +303,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass.data[DOMAIN] = {}
         _LOGGER.info("Setting up %s", DOMAIN)
     await async_install_frontend_resource(hass) # copy to card to the location it is supposed to be at.
+    await async_serve_card_without_local(hass)
     await async_register_card(hass,entry)
     host = str(entry.data[CONF_HOST]).strip()
     community = entry.data[CONF_COMMUNITY]
@@ -279,6 +327,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     manufacturer = "Unknown"  # Initialize here, outside try block
     detection_summary = "manual"  # Initialize here too
     is_first_install = CONF_PORTS not in entry.options
+    stored_ports = entry.options.get(CONF_PORTS)
     
     try:
         async with asyncio.timeout(DISCOVERY_TIMEOUT):
@@ -446,6 +495,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     }
 
     _migrate_host_ids(hass, entry, host)
+    # Only for a selection that was stored before this setup: the ports chosen
+    # just now for a first install (or its 8-port fallback) must not delete anything.
+    if isinstance(stored_ports, list) and stored_ports:
+        _remove_deselected_port_entities(hass, entry, host, ports)
 
     # Create coordinator
     coordinator = SwitchPortCoordinator(

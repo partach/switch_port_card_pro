@@ -8,6 +8,8 @@ import pytest
 from custom_components.switch_port_card_pro import snmp_helper
 from custom_components.switch_port_card_pro.snmp_helper import (
     _extract_manufacturer,
+    _is_physical_interface,
+    _is_virtual_interface,
     async_snmp_walk,
     is_valid_oid,
     normalize_oid,
@@ -57,6 +59,34 @@ def test_is_valid_oid(oid, valid):
 )
 def test_manufacturer_from_sysdescr(sys_descr, vendor):
     assert _extract_manufacturer(sys_descr) == vendor
+
+
+@pytest.mark.parametrize(
+    "descr",
+    [
+        # numbered Wi-Fi radios, bridges, bonds and container links (routers, access points)
+        "wlan0", "wlan1-1", "ath0", "wl0.1", "wifi0", "br0", "bond0", "dummy0", "veth3f2a1b",
+        # VLAN sub-interfaces of a physical port
+        "eth0.100", "lan1.20",
+        # these were rejected before and still are
+        "lo", "br-lan", "vlan1", "Port-channel1", "tunl0",
+    ],
+)
+def test_virtual_interfaces_are_not_ports(descr):
+    assert _is_virtual_interface(descr.lower())
+
+
+@pytest.mark.parametrize(
+    "descr",
+    [
+        "eth0", "ether1", "lan1", "wan", "swp1", "GigabitEthernet1/0/1", "TenGigabitEthernet1/1/4",
+        "ge.1.1", "port1.0.1", "Port 5", "Slot: 0 Port: 1 Gigabit - Level", "sfp-sfpplus1",
+        "Broadcom NetXtreme Gigabit Ethernet",
+    ],
+)
+def test_physical_ports_are_kept(descr):
+    assert not _is_virtual_interface(descr.lower())
+    assert _is_physical_interface(descr.lower(), descr, 5)
 
 
 class _Value:

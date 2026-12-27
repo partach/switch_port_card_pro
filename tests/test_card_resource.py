@@ -4,11 +4,17 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+from homeassistant.components.http import StaticPathConfig
 from homeassistant.components.lovelace.resources import ResourceStorageCollection
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.loader import async_get_integration
+from homeassistant.setup import async_setup_component
 
-from custom_components.switch_port_card_pro import async_register_card
+from custom_components.switch_port_card_pro import (
+    async_install_frontend_resource,
+    async_register_card,
+    async_serve_card_without_local,
+)
 from custom_components.switch_port_card_pro.const import DOMAIN
 
 HACS = "/hacsfiles/switch_port_card_pro_card/switch-port-card-pro.js"
@@ -109,3 +115,46 @@ async def test_with_home_assistants_own_resource_collection(hass):
     await resources.async_update_item(item_id, {"url": f"{HACS}?v=0.9"})  # as left by an old version
     await async_register_card(hass, None)
     assert [(item["id"], item["url"]) for item in resources.async_items()] == [(item_id, f"{HACS}?v={version}")]
+
+
+# --------------------------------------------------------------------------
+# Serving the card when Home Assistant does not serve /local
+# --------------------------------------------------------------------------
+async def _http_with_config_dir(hass, tmp_path):
+    """Home Assistant's real HTTP server on an empty config folder holding the integration."""
+    hass.config.config_dir = str(tmp_path)
+    frontend = tmp_path / "custom_components" / DOMAIN / "frontend"
+    frontend.mkdir(parents=True)
+    (frontend / "switch-port-card-pro.js").write_text("// card")
+    assert await async_setup_component(hass, "http", {})
+
+
+async def test_card_is_served_when_www_did_not_exist_at_startup(hass, hass_client, tmp_path):
+    """Home Assistant only serves /local if www/ was there when it started."""
+    await _http_with_config_dir(hass, tmp_path)
+    await async_install_frontend_resource(hass)  # creates www/ - too late for /local
+    client = await hass_client()
+    assert (await client.get(LOCAL)).status == 404
+
+    await async_serve_card_without_local(hass)
+    await async_serve_card_without_local(hass)  # a second switch, or a reload
+
+    response = await client.get(LOCAL)
+    assert response.status == 200
+    assert await response.text() == "// card"
+
+
+async def test_nothing_is_added_when_local_is_served(hass, tmp_path):
+    (tmp_path / "www").mkdir()
+    await _http_with_config_dir(hass, tmp_path)
+    await hass.http.async_register_static_paths([StaticPathConfig("/local", str(tmp_path / "www"), False)])
+    served = len(list(hass.http.app.router.resources()))
+
+    await async_serve_card_without_local(hass)
+
+    assert len(list(hass.http.app.router.resources())) == served
+
+
+async def test_setup_works_without_the_http_component(hass):
+    hass.http = None
+    await async_serve_card_without_local(hass)
