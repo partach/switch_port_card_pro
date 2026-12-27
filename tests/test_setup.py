@@ -79,6 +79,41 @@ async def test_only_the_selected_ports_are_monitored(hass):
     await hass.config_entries.async_unload(entry.entry_id)
 
 
+async def test_entities_of_deselected_ports_are_removed(hass):
+    """A port taken out of the selection used to stay behind as a dead entity."""
+    entry = make_entry(hass, options={"snmp_version": "v2c", "ports": [1, 2]})
+    ent_reg = er.async_get(hass)
+    prefix = f"{entry.entry_id}_10.0.0.1"
+    kept = ent_reg.async_get_or_create("sensor", DOMAIN, f"{prefix}_port_2_status", config_entry=entry)
+    gone = ent_reg.async_get_or_create("sensor", DOMAIN, f"{prefix}_port_3_status", config_entry=entry)
+    firmware = ent_reg.async_get_or_create("sensor", DOMAIN, f"{entry.entry_id}_firmware", config_entry=entry)
+    other = make_entry(hass, host="10.0.0.2", options={"snmp_version": "v2c", "ports": [1, 2, 3]})
+    foreign = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, f"{other.entry_id}_10.0.0.2_port_3_status", config_entry=other
+    )
+
+    await _setup(hass, entry, detected=_detected(8))
+
+    assert ent_reg.async_get(gone.entity_id) is None
+    assert ent_reg.async_get(kept.entity_id) is not None
+    assert ent_reg.async_get(firmware.entity_id) is not None
+    assert ent_reg.async_get(foreign.entity_id) is not None  # another switch, where port 3 is selected
+    await hass.config_entries.async_unload(entry.entry_id)
+    await hass.config_entries.async_unload(other.entry_id)
+
+
+async def test_failed_detection_on_first_setup_removes_nothing(hass):
+    """Without a stored selection the 8-port fallback is a guess, not a choice."""
+    entry = make_entry(hass, options={"snmp_version": "v2c"})
+    ent_reg = er.async_get(hass)
+    port_12 = ent_reg.async_get_or_create(
+        "sensor", DOMAIN, f"{entry.entry_id}_10.0.0.1_port_12_status", config_entry=entry
+    )
+    await _setup(hass, entry)
+    assert ent_reg.async_get(port_12.entity_id) is not None
+    await hass.config_entries.async_unload(entry.entry_id)
+
+
 async def test_first_setup_selects_every_detected_port(hass):
     entry = make_entry(hass, options={"snmp_version": "v2c"})
     await _setup(hass, entry, detected=_detected(5))
