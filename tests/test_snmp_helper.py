@@ -4,6 +4,7 @@ from __future__ import annotations
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from pysnmp.proto.rfc1902 import OctetString
 
 from custom_components.switch_port_card_pro import snmp_helper
 from custom_components.switch_port_card_pro.snmp_helper import (
@@ -14,7 +15,6 @@ from custom_components.switch_port_card_pro.snmp_helper import (
     is_valid_oid,
     normalize_oid,
 )
-from pysnmp.proto.rfc1902 import OctetString
 
 STATUS = "1.3.6.1.2.1.2.2.1.8"
 
