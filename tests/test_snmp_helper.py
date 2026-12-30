@@ -14,6 +14,7 @@ from custom_components.switch_port_card_pro.snmp_helper import (
     is_valid_oid,
     normalize_oid,
 )
+from pysnmp.proto.rfc1902 import OctetString
 
 STATUS = "1.3.6.1.2.1.2.2.1.8"
 
@@ -104,7 +105,9 @@ def _agent(rows, calls):
         async def walk(*args, **kwargs):
             calls.append((kind, str(args[-1])))
             for oid, value in rows:
-                yield None, None, None, [(oid, _Value(value))]
+                yield None, None, None, [
+                    (oid, _Value(value) if isinstance(value, str) else value)
+                ]
 
         return walk
 
@@ -152,3 +155,19 @@ async def test_walk_uses_getbulk_only_when_asked_and_never_on_v1(hass):
     assert (await _walk(ROWS, bulk=True, mp_model=1))[1] == [("getbulk", STATUS)]
     assert (await _walk(ROWS, bulk=False, mp_model=1))[1] == [("getnext", STATUS)]
     assert (await _walk(ROWS, bulk=True, mp_model=0))[1] == [("getnext", STATUS)]
+
+
+@pytest.mark.parametrize("raw", [
+    b"port1",
+    b"port1\x00",
+    b"port1\x00\x00",
+])
+async def test_walk_handles_null_terminated_ifdescr(hass, raw):
+    oid = "1.3.6.1.2.1.2.2.1.2"
+
+    result, _ = await _walk(
+        [(f"{oid}.1", OctetString(raw))],
+        oid=oid,
+    )
+
+    assert result == {f"{oid}.1": "port1"}

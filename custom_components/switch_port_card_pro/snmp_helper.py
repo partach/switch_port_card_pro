@@ -17,6 +17,7 @@ from pysnmp.hlapi.v3arch.asyncio import (
     get_cmd,
     walk_cmd,
 )
+from pysnmp.proto.rfc1902 import OctetString
 
 try:
     from pysnmp.hlapi.v3arch.asyncio import bulk_walk_cmd
@@ -124,12 +125,12 @@ def _create_engine():
 async def _ensure_engine(hass):
     """Ensure SNMP engine is created (thread-safe)."""
     global _SNMP_ENGINE
-    
+
     async with _ENGINE_LOCK:
         if _SNMP_ENGINE is None:
             _SNMP_ENGINE = await hass.async_add_executor_job(_create_engine)
             _LOGGER.debug("SNMP engine created")
-    
+
     return _SNMP_ENGINE
 
 
@@ -146,16 +147,16 @@ async def async_snmp_get(
     """Ultra-reliable async SNMP GET."""
     if not oid or not oid.strip():
         return None
-    
+
     engine = await _ensure_engine(hass)
     transport = None
-    
+
     try:
         transport = await UdpTransportTarget.create((host, snmp_port))
         transport.timeout = timeout
         transport.retries = retries
         obj_identity = ObjectIdentity(normalize_oid(oid))
-        
+
         error_indication, error_status, _error_index, var_binds = await get_cmd(
             engine,
             CommunityData(community, mpModel=mp_model),
@@ -284,17 +285,17 @@ async def async_snmp_walk(
                 lexicographicMode=False,
                 ignoreNonIncreasingOid=True,
             )
-        
+
         try:
             async for error_indication, error_status, error_index, var_binds in iterator:
                 if error_indication:
                     _LOGGER.debug("SNMP WALK error: %s", error_indication)
                     break
-                
+
                 if error_status:
                     _LOGGER.debug("SNMP WALK error status: %s", error_status.prettyPrint())
                     break
-    
+
                 for var_bind in var_binds:
                     oid, value = var_bind
                     oid_str = str(oid)
@@ -309,17 +310,30 @@ async def async_snmp_walk(
                             host, base_oid, oid_str,
                         )
                         return results
-                    results[oid_str] = value.prettyPrint()
+
+                    text = value.prettyPrint()
+                    # Some switches return NUL-terminated interface descriptions.
+                    # Decode printable ASCII before physical port detection.
+                    if base_oid == CONF_OID_IDESCR and isinstance(value, OctetString):
+                        raw = value.asOctets()
+                        trimmed = raw.rstrip(b"\x00")
+
+                        if trimmed != raw and trimmed and all(
+                            32 <= byte <= 126 for byte in trimmed
+                        ):
+                            text = trimmed.decode("ascii")
+                    results[oid_str] = text
+
         except asyncio.CancelledError:
             raise
         except Exception as iter_err:  # noqa: BLE001 - pysnmp raises many types; keep partial results
             _LOGGER.debug("SNMP WALK iterator failed on %s (oid=%s): %s", host, base_oid, iter_err)
-    
+
     except asyncio.CancelledError:
         raise
     except Exception as exc:  # noqa: BLE001 - pysnmp raises many types; keep partial results
         _LOGGER.debug("SNMP WALK failed on %s (%s): %s", host, base_oid, exc)
-    
+
     return results
 
 
@@ -395,15 +409,15 @@ async def discover_physical_ports(
         if not descr_data:
             _LOGGER.debug("discover_physical_ports: no ifDescr data from %s", host)
             return {}
-        
+
         _LOGGER.debug("ifDescr data from %s: %d interfaces found", host, len(descr_data))
-        
+
         # Step 2: Get interface types (for reliable SFP detection)
         type_data = await async_snmp_walk(
             hass, host, community, snmp_port, CONF_OID_IFTYPE, mp_model=mp_model
         )
         _LOGGER.debug("ifType data from %s: %d types found", host, len(type_data))
-        
+
         # Step 3: Get speed data
         speed_data = await async_snmp_walk(
             hass, host, community, snmp_port, CONF_OID_IFSPEED, mp_model=mp_model
@@ -411,7 +425,7 @@ async def discover_physical_ports(
         high_speed_data = await async_snmp_walk(
             hass, host, community, snmp_port, CONF_OID_IFHIGHSPEED, mp_model=mp_model
         )
-        
+
         # Step 4: Get sysDescr for manufacturer info
         # sysDescr.0 is a single value: a walk of it returns nothing, so GET it.
         sys_descr = await async_snmp_get(
@@ -419,7 +433,7 @@ async def discover_physical_ports(
             timeout=5, retries=1, mp_model=mp_model,
         ) or "Unknown"
         _LOGGER.debug("sysDescr from %s: %s", host, sys_descr)
-        
+
         # Extract manufacturer from sysDescr
         manufacturer = _extract_manufacturer(sys_descr)
 
@@ -453,17 +467,17 @@ async def discover_physical_ports(
                 descr_lower = descr_clean.lower()
             except (ValueError, IndexError, AttributeError):
                 continue
-            
+
             # === STEP 1: Reject obvious virtual/junk interfaces ===
             if _is_virtual_interface(descr_lower):
                 continue
-            
+
             # === STEP 2: Accept anything that looks like a real port ===
             is_likely_physical = _is_physical_interface(descr_lower, descr_clean, if_index)
-            
+
             if not is_likely_physical:
                 continue
-            
+
             # === STEP 3: SFP vs Copper detection ===
             if_type = _get_interface_type(type_data, if_index)
             is_sfp, detection = _detect_sfp_port(if_type, descr_lower)
@@ -487,13 +501,13 @@ async def discover_physical_ports(
                     pass
 
             is_copper = not is_sfp
-            
+
             # === STEP 4: Port speed ===
             speed_mbps = _get_port_speed(speed_data, high_speed_data, if_index)
-            
+
             # === STEP 5: Friendly name generation ===
             name = _generate_port_name(descr_clean, descr_lower, logical_port)
-            
+
             mapping[logical_port] = {
                 "if_index": if_index,
                 "name": name,
@@ -505,7 +519,7 @@ async def discover_physical_ports(
                 "manufacturer": manufacturer,
             }
             logical_port += 1
-        
+
         copper_count = sum(1 for p in mapping.values() if p["is_copper"])
         sfp_count = len(mapping) - copper_count
         _LOGGER.info(
@@ -513,7 +527,7 @@ async def discover_physical_ports(
             len(mapping), host, copper_count, sfp_count, manufacturer
         )
         return mapping
-        
+
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -572,7 +586,7 @@ def _is_virtual_interface(descr_lower: str) -> bool:
     # Quick rejections first
     if any(x in descr_lower for x in ["cpu interface", "link aggregate", "logical-int", "port-channel", "stackport", "stacksub"]):
         return True
-    
+
     # Patterns that should match at word start
     word_start_bad = [
         r'\bvlan', r'\btun', r'\bgre', r'\bimq', r'\bifb',
@@ -581,7 +595,7 @@ def _is_virtual_interface(descr_lower: str) -> bool:
     ]
     if any(re.search(pattern, descr_lower) for pattern in word_start_bad):
         return True
-    
+
     # Patterns that need exact word match
     exact_word_bad = [
         r'\blo\b', r'\bbr\b', r'\bdummy\b', r'\bwlan\b',
@@ -606,11 +620,11 @@ def _is_physical_interface(descr_lower: str, descr_clean: str, if_index: int) ->
     # Universal exclusion of management/console ports
     if any(k in descr_lower for k in ["mgmt", "management", "console"]):
         return False
-        
+
     # Specifically catch Cisco/Standard management ports like GigabitEthernet0/0
     if re.search(r'ethernet0/0$', descr_lower):
         return False
-    
+
     # Check for common physical port indicators
     is_likely_physical = (
         any(k in descr_lower for k in [
@@ -621,23 +635,23 @@ def _is_physical_interface(descr_lower: str, descr_clean: str, if_index: int) ->
         re.match(r'^[pg]\d+$', descr_lower) or
         (descr_lower.startswith("slot:") and "port:" in descr_lower)
     )
-    
+
     # Special case: single-digit descriptions
     if descr_clean.isdigit():
         return if_index < 1000
-    
+
     return is_likely_physical
 
 
 def _get_interface_type(type_data: dict, if_index: int) -> int:
     """Extract interface type from SNMP data."""
     raw_type = "0"
-    
+
     for t_oid, t_val in type_data.items():
         if t_oid.endswith(f".{if_index}"):
             raw_type = t_val
             break
-    
+
     try:
         # Handle types like "ethernetCsmacd(6)"
         if '(' in str(raw_type):
@@ -664,13 +678,13 @@ def _detect_sfp_port(if_type: int, descr_lower: str) -> tuple[bool, str]:
     # Standard SNMP types for fiber
     if if_type in (56, 161, 171, 172):
         return True, "type_match"
-    
+
     # Common keyword matching
     is_sfp_by_name = any(k in descr_lower for k in [
-        "sfp", "fiber", "fibre", "optical", "1000base-x", "10gbase-", 
+        "sfp", "fiber", "fibre", "optical", "1000base-x", "10gbase-",
         "mini-gbic", "sfp+", "sfp28", "25g", "40g", "100g", "qsfp"
     ])
-    
+
     if is_sfp_by_name or "fortygigabit" in descr_lower:
         return True, "name_keyword"
 
@@ -685,7 +699,7 @@ def _get_port_speed(speed_data: dict, high_speed_data: dict, if_index: int) -> i
             return int(raw_high)
         except (ValueError, TypeError):
             pass
-    
+
     # Fall back to regular speed (ifSpeed)
     raw_speed = speed_data.get(f"{CONF_OID_IFSPEED}.{if_index}")
     if raw_speed:
@@ -693,7 +707,7 @@ def _get_port_speed(speed_data: dict, high_speed_data: dict, if_index: int) -> i
             return int(raw_speed) // 1_000_000
         except (ValueError, TypeError):
             pass
-    
+
     return 0
 
 
@@ -704,25 +718,25 @@ def _generate_port_name(descr_clean: str, descr_lower: str, logical_port: int) -
         match = re.search(r"port:\s*(\d+)", descr_lower, re.IGNORECASE)
         if match:
             return f"Port {match.group(1)}"
-    
+
     # Pure numeric description
     if descr_clean.isdigit():
         return f"Port {descr_clean}"
-    
+
     # Cisco GigabitEthernet format
     if "gigabitethernet" in descr_lower:
         match = re.search(r'(\d+)$', descr_lower)
         if match:
             return f"Port {match.group(1)}"
         return descr_clean
-    
+
     # Already has "port" in name
     if "port " in descr_lower:
         return descr_clean
-    
+
     # Standard interface names
     if descr_lower.startswith(("eth", "ge.", "swp", "xe.")):
         return descr_clean
-    
+
     # Fallback
     return f"Port {logical_port}"
