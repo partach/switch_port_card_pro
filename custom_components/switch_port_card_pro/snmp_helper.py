@@ -17,7 +17,6 @@ from pysnmp.hlapi.v3arch.asyncio import (
     get_cmd,
     walk_cmd,
 )
-from pysnmp.proto.rfc1902 import OctetString
 
 try:
     from pysnmp.hlapi.v3arch.asyncio import bulk_walk_cmd
@@ -62,6 +61,27 @@ def normalize_oid(oid: str | None) -> str:
 def is_valid_oid(oid: str) -> bool:
     """Return True for a numeric dotted OID (after normalize_oid)."""
     return bool(_OID_RE.match(oid))
+
+
+_HEX_BYTES_RE = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
+
+
+def snmp_text(value: str) -> str:
+    """Return an SNMP value that is known to be text without trailing NUL bytes.
+
+    Some switches (e.g. D-Link DGS-1100) end their texts with a NUL byte, now
+    and then or always. pysnmp prints any text with such a byte as hex:
+    "port1\\0" becomes "0x706f72743100". Hex that is not NUL-terminated
+    printable ASCII is returned as it is.
+
+    Only use this where a text is expected: binary data can look the same.
+    """
+    if _HEX_BYTES_RE.fullmatch(value):
+        raw = bytes.fromhex(value[2:])
+        trimmed = raw.rstrip(b"\x00")
+        if trimmed != raw and all(32 <= byte <= 126 for byte in trimmed):
+            return trimmed.decode("ascii")
+    return value.rstrip("\x00")
 
 
 # Global engine and lock for thread-safe initialization
@@ -310,20 +330,7 @@ async def async_snmp_walk(
                             host, base_oid, oid_str,
                         )
                         return results
-
-                    text = value.prettyPrint()
-                    # Some switches return NUL-terminated interface descriptions.
-                    # Decode printable ASCII before physical port detection.
-                    if base_oid == CONF_OID_IDESCR and isinstance(value, OctetString):
-                        raw = value.asOctets()
-                        trimmed = raw.rstrip(b"\x00")
-
-                        if trimmed != raw and trimmed and all(
-                            32 <= byte <= 126 for byte in trimmed
-                        ):
-                            text = trimmed.decode("ascii")
-                    results[oid_str] = text
-
+                    results[oid_str] = value.prettyPrint()
         except asyncio.CancelledError:
             raise
         except Exception as iter_err:  # noqa: BLE001 - pysnmp raises many types; keep partial results
@@ -431,7 +438,8 @@ async def discover_physical_ports(
         sys_descr = await async_snmp_get(
             hass, host, community, snmp_port, CONF_OID_SYSDESCR,
             timeout=5, retries=1, mp_model=mp_model,
-        ) or "Unknown"
+        )
+        sys_descr = snmp_text(sys_descr or "") or "Unknown"
         _LOGGER.debug("sysDescr from %s: %s", host, sys_descr)
         
         # Extract manufacturer from sysDescr
@@ -463,7 +471,7 @@ async def discover_physical_ports(
             try:
                 # Extract ifIndex from the end of the OID
                 if_index = int(oid_str.split(".")[-1])
-                descr_clean = descr_raw.strip()
+                descr_clean = snmp_text(descr_raw).strip()
                 descr_lower = descr_clean.lower()
             except (ValueError, IndexError, AttributeError):
                 continue

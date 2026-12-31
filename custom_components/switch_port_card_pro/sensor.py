@@ -41,6 +41,7 @@ from .snmp_helper import (
     async_snmp_reachable,
     async_snmp_walk,
     bulk_walk_cmd,
+    snmp_text,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,7 +88,7 @@ _PETH_DETECTION_STATUS_OID = "1.3.6.1.2.1.105.1.1.1.6"
 
 def _clean_snmp_text(val: Any) -> str:
     """An SNMP value as plain text, without surrounding quotes or spaces."""
-    return str(val).strip().strip('"').strip()
+    return snmp_text(str(val)).strip().strip('"').strip()
 
 
 def _poe_power_mw(raw: dict[str, str]) -> dict[str, int]:
@@ -523,7 +524,9 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
         tx = parse(walk_map.get("tx", {}))
         status = parse(walk_map.get("status", {}))
         speed = parse(walk_map.get("speed", {}))
-        name = parse(walk_map.get("name", {}), int_val=False)
+        name = {
+            idx: snmp_text(val) for idx, val in parse(walk_map.get("name", {}), int_val=False).items()
+        }
         vlan = parse(walk_map.get("vlan", {}))
         poe_power = self._parse_poe(walk_map.get("poe_power", {}), "power")
         poe_status = self._parse_poe(walk_map.get("poe_status", {}), "status")
@@ -610,7 +613,11 @@ class SwitchPortCoordinator(DataUpdateCoordinator[SwitchPortData]):
 
         def get(oid_key: str) -> str | None:
             oid = self.system_oids.get(oid_key)
-            return raw_system.get(oid) if oid else None
+            value = raw_system.get(oid) if oid else None
+            if value is None:
+                return None
+            # The custom value can be anything, so hex may really be binary data.
+            return value.rstrip("\x00") if oid_key == "custom" else snmp_text(value)
 
         system = {
             "cpu": get("cpu"),

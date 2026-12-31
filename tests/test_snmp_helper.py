@@ -7,13 +7,16 @@ import pytest
 from pysnmp.proto.rfc1902 import OctetString
 
 from custom_components.switch_port_card_pro import snmp_helper
+from custom_components.switch_port_card_pro.const import CONF_OID_IDESCR
 from custom_components.switch_port_card_pro.snmp_helper import (
     _extract_manufacturer,
     _is_physical_interface,
     _is_virtual_interface,
     async_snmp_walk,
+    discover_physical_ports,
     is_valid_oid,
     normalize_oid,
+    snmp_text,
 )
 
 STATUS = "1.3.6.1.2.1.2.2.1.8"
@@ -105,9 +108,7 @@ def _agent(rows, calls):
         async def walk(*args, **kwargs):
             calls.append((kind, str(args[-1])))
             for oid, value in rows:
-                yield None, None, None, [
-                    (oid, _Value(value) if isinstance(value, str) else value)
-                ]
+                yield None, None, None, [(oid, _Value(value))]
 
         return walk
 
@@ -157,17 +158,50 @@ async def test_walk_uses_getbulk_only_when_asked_and_never_on_v1(hass):
     assert (await _walk(ROWS, bulk=True, mp_model=0))[1] == [("getnext", STATUS)]
 
 
-@pytest.mark.parametrize("raw", [
-    b"port1",
-    b"port1\x00",
-    b"port1\x00\x00",
-])
-async def test_walk_handles_null_terminated_ifdescr(hass, raw):
-    oid = "1.3.6.1.2.1.2.2.1.2"
+# --------------------------------------------------------------------------
+# Texts ending in a NUL byte (issue #73, D-Link DGS-1100-08V2)
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("raw", "text"),
+    [
+        (b"port1", "port1"),
+        (b"port1\x00", "port1"),
+        (b"port1\x00\x00", "port1"),
+        (b"\x00", ""),
+        (b"", ""),
+        # not NUL-terminated ASCII text: as pysnmp prints it
+        (b"\x00\x1a\x2b\x3c\x4d\x00", "0x001a2b3c4d00"),
+        (b"po\x00rt\x00", "0x706f00727400"),
+        (b"\x01\x02", "0x0102"),
+    ],
+)
+def test_snmp_text(raw, text):
+    assert snmp_text(OctetString(raw).prettyPrint()) == text
 
-    result, _ = await _walk(
-        [(f"{oid}.1", OctetString(raw))],
-        oid=oid,
-    )
 
-    assert result == {f"{oid}.1": "port1"}
+def test_snmp_text_leaves_other_values_alone():
+    assert snmp_text("SW-1\x00") == "SW-1"  # fields pysnmp has a MIB for keep the raw NUL
+    for value in ("42", "10.0.0.0", "0x", "0xZZ00", "0x123"):
+        assert snmp_text(value) == value
+
+
+@pytest.mark.parametrize("ending", [b"", b"\x00", b"\x00\x00"])
+async def test_discovery_finds_ports_with_nul_terminated_descriptions(hass, ending):
+    """A skipped port also shifted the number of every port after it."""
+    descriptions = {
+        f"{CONF_OID_IDESCR}.{i}": OctetString(b"port%d" % i + (ending if i in (1, 5) else b"")).prettyPrint()
+        for i in range(1, 9)
+    }
+
+    async def walk(_hass, _host, _community, _port, oid, **_kwargs):
+        return descriptions if oid == CONF_OID_IDESCR else {}
+
+    with (
+        patch.object(snmp_helper, "async_snmp_walk", side_effect=walk),
+        patch.object(snmp_helper, "async_snmp_get", AsyncMock(return_value="D-Link DGS-1100\x00")),
+    ):
+        ports = await discover_physical_ports(hass, "10.0.0.1", "public", 161)
+
+    assert {port: info["if_index"] for port, info in ports.items()} == {i: i for i in range(1, 9)}
+    assert [info["if_descr"] for info in ports.values()] == [f"port{i}" for i in range(1, 9)]
+    assert ports[1]["manufacturer"] == "D-Link"
