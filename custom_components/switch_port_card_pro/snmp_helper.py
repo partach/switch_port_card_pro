@@ -17,6 +17,7 @@ from pysnmp.hlapi.v3arch.asyncio import (
     get_cmd,
     walk_cmd,
 )
+from pysnmp.proto.rfc1902 import OctetString
 
 try:
     from pysnmp.hlapi.v3arch.asyncio import bulk_walk_cmd
@@ -66,22 +67,50 @@ def is_valid_oid(oid: str) -> bool:
 _HEX_BYTES_RE = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
 
 
-def snmp_text(value: str) -> str:
-    """Return an SNMP value that is known to be text without trailing NUL bytes.
+def _decode_text(raw: bytes) -> str | None:
+    """Decode the bytes of an SNMP text, or return None if they are not text.
 
-    Some switches (e.g. D-Link DGS-1100) end their texts with a NUL byte, now
-    and then or always. pysnmp prints any text with such a byte as hex:
-    "port1\\0" becomes "0x706f72743100". Hex that is not NUL-terminated
-    printable ASCII is returned as it is.
+    Trailing NUL bytes are dropped; some switches (e.g. D-Link DGS-1100) send
+    them now and then. Text is UTF-8, or Latin-1 on older switches.
+    """
+    raw = raw.rstrip(b"\x00")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Any bytes are valid Latin-1, so only believe it for mostly plain text.
+        if 2 * sum(byte > 126 for byte in raw) > len(raw):
+            return None
+        text = raw.decode("latin-1")
+    return text if all(char.isprintable() or char in "\t\r\n" for char in text) else None
+
+
+def snmp_text(value: str) -> str:
+    """Return the readable form of an SNMP value that is known to be text.
+
+    pysnmp prints a text with any byte outside printable ASCII as hex: "port1"
+    with a trailing NUL byte becomes "0x706f72743100", and "Büro" becomes
+    "0x42c3bc726f". Hex that does not decode to text is returned as it is.
 
     Only use this where a text is expected: binary data can look the same.
     """
     if _HEX_BYTES_RE.fullmatch(value):
-        raw = bytes.fromhex(value[2:])
-        trimmed = raw.rstrip(b"\x00")
-        if trimmed != raw and all(32 <= byte <= 126 for byte in trimmed):
-            return trimmed.decode("ascii")
+        text = _decode_text(bytes.fromhex(value[2:]))
+        if text is not None:
+            return text
     return value.rstrip("\x00")
+
+
+def _pretty_value(value: Any) -> str:
+    """value.prettyPrint(), but without losing letters.
+
+    For a field whose MIB says it is ASCII text (sysName, sysDescr), pysnmp
+    drops every other byte: "Büro" becomes "Bro".
+    """
+    if isinstance(value, OctetString) and getattr(value, "displayHint", "") == "255a":
+        raw = value.asOctets()
+        if not raw.isascii() and (text := _decode_text(raw)) is not None:
+            return text
+    return value.prettyPrint()
 
 
 # Global engine and lock for thread-safe initialization
@@ -199,7 +228,7 @@ async def async_snmp_get(
             _LOGGER.debug("SNMP GET error status: %s", msg)
             return None
 
-        return var_binds[0][1].prettyPrint() if var_binds else None
+        return _pretty_value(var_binds[0][1]) if var_binds else None
 
     except asyncio.CancelledError:
         raise

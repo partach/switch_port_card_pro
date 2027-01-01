@@ -398,20 +398,20 @@ def test_system_values_are_converted(hass):
     assert SystemUptimeSensor(coordinator, "e").native_value == 86400
 
 
-async def test_nul_terminated_texts_are_readable(hass):
-    """Texts ending in a NUL byte arrive as hex, or with the NUL still in them (issue #73)."""
+async def test_texts_that_arrive_as_hex_are_readable(hass):
+    """Texts with an accent or ending in a NUL byte (issue #73) arrive as hex."""
     alias = "1.3.6.1.2.1.31.1.1.1.18"
     hostname, firmware, custom = "1.3.6.1.2.1.1.5.0", "1.3.6.1.4.1.171.1.1.0", "1.3.6.1.4.1.171.1.2.0"
     switch = FakeSwitch(
-        {STATUS: {1: 1, 2: 1, 3: 1}, alias: {1: "0x4e415300", 2: "TV", 3: "0x00"}},
+        {STATUS: {1: 1, 2: 1, 3: 1, 4: 1}, alias: {1: "0x4e415300", 2: "TV", 3: "0x00", 4: "0x42c3bc726f"}},
         {hostname: "SW-1\x00", firmware: "0x56312e3000", custom: "0x4000"},
     )
     coordinator = make_coordinator(
-        hass, [1, 2, 3], base={**BASE_OIDS, "name": alias},
+        hass, [1, 2, 3, 4], base={**BASE_OIDS, "name": alias},
         system={"hostname": hostname, "firmware": firmware, "custom": custom},
     )
     data = await poll(coordinator, switch)
-    assert [port["name"] for port in data.ports.values()] == ["NAS", "TV", ""]
+    assert [port["name"] for port in data.ports.values()] == ["NAS", "TV", "", "Büro"]
     assert data.system["hostname"] == "SW-1"
     assert data.system["firmware"] == "V1.0"
     assert data.system["custom"] == "0x4000"  # may be binary (a bitmap): not turned into "@"
