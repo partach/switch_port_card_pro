@@ -17,6 +17,7 @@ from pysnmp.hlapi.v3arch.asyncio import (
     get_cmd,
     walk_cmd,
 )
+from pysnmp.proto.rfc1902 import OctetString
 
 try:
     from pysnmp.hlapi.v3arch.asyncio import bulk_walk_cmd
@@ -61,6 +62,55 @@ def normalize_oid(oid: str | None) -> str:
 def is_valid_oid(oid: str) -> bool:
     """Return True for a numeric dotted OID (after normalize_oid)."""
     return bool(_OID_RE.match(oid))
+
+
+_HEX_BYTES_RE = re.compile(r"0x(?:[0-9a-fA-F]{2})+")
+
+
+def _decode_text(raw: bytes) -> str | None:
+    """Decode the bytes of an SNMP text, or return None if they are not text.
+
+    Trailing NUL bytes are dropped; some switches (e.g. D-Link DGS-1100) send
+    them now and then. Text is UTF-8, or Latin-1 on older switches.
+    """
+    raw = raw.rstrip(b"\x00")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        # Any bytes are valid Latin-1, so only believe it for mostly plain text.
+        if 2 * sum(byte > 126 for byte in raw) > len(raw):
+            return None
+        text = raw.decode("latin-1")
+    return text if all(char.isprintable() or char in "\t\r\n" for char in text) else None
+
+
+def snmp_text(value: str) -> str:
+    """Return the readable form of an SNMP value that is known to be text.
+
+    pysnmp prints a text with any byte outside printable ASCII as hex: "port1"
+    with a trailing NUL byte becomes "0x706f72743100", and "Büro" becomes
+    "0x42c3bc726f". Hex that does not decode to text is returned as it is.
+
+    Only use this where a text is expected: binary data can look the same.
+    """
+    if _HEX_BYTES_RE.fullmatch(value):
+        text = _decode_text(bytes.fromhex(value[2:]))
+        if text is not None:
+            return text
+    return value.rstrip("\x00")
+
+
+def _pretty_value(value: Any) -> str:
+    """value.prettyPrint(), but without losing letters.
+
+    For a field whose MIB says it is ASCII text (sysName, sysDescr), pysnmp
+    drops every other byte: "Büro" becomes "Bro".
+    """
+    if isinstance(value, OctetString) and getattr(value, "displayHint", "") == "255a":
+        raw = value.asOctets()
+        if not raw.isascii() and (text := _decode_text(raw)) is not None:
+            return text
+    return value.prettyPrint()
 
 
 # Global engine and lock for thread-safe initialization
@@ -178,7 +228,7 @@ async def async_snmp_get(
             _LOGGER.debug("SNMP GET error status: %s", msg)
             return None
 
-        return var_binds[0][1].prettyPrint() if var_binds else None
+        return _pretty_value(var_binds[0][1]) if var_binds else None
 
     except asyncio.CancelledError:
         raise
@@ -417,7 +467,8 @@ async def discover_physical_ports(
         sys_descr = await async_snmp_get(
             hass, host, community, snmp_port, CONF_OID_SYSDESCR,
             timeout=5, retries=1, mp_model=mp_model,
-        ) or "Unknown"
+        )
+        sys_descr = snmp_text(sys_descr or "") or "Unknown"
         _LOGGER.debug("sysDescr from %s: %s", host, sys_descr)
         
         # Extract manufacturer from sysDescr
@@ -449,7 +500,7 @@ async def discover_physical_ports(
             try:
                 # Extract ifIndex from the end of the OID
                 if_index = int(oid_str.split(".")[-1])
-                descr_clean = descr_raw.strip()
+                descr_clean = snmp_text(descr_raw).strip()
                 descr_lower = descr_clean.lower()
             except (ValueError, IndexError, AttributeError):
                 continue

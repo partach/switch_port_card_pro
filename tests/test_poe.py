@@ -102,3 +102,10 @@ async def test_numeric_tables_behave_as_before(hass):
     second = PortStatusSensor(coordinator, "e", 2).extra_state_attributes
     assert (first["poe_power_watts"], first["poe_enabled"]) == (15.4, True)
     assert (second["poe_power_watts"], second["poe_enabled"]) == (0.0, False)
+
+
+def test_nul_terminated_texts():
+    """Some D-Link switches end texts with a NUL byte, which arrives as hex (issue #73)."""
+    assert _mw({1: "0x342e3400", 2: "0.0"}) == {1: 4400, 2: 0}
+    assert _poe_status_value("0x504f574552204f4e00") == 1  # "POWER ON\\0"
+    assert _poe_status_value("0x504f574552204f464600") == 0  # "POWER OFF\\0"
