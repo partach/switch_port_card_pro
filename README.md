@@ -1,10 +1,9 @@
 # Switch Port Integration Pro
 [![Home Assistant](https://img.shields.io/badge/Home_Assistant-00A1DF?style=flat-square&logo=home-assistant&logoColor=white)](https://www.home-assistant.io)
-[![HACS](https://img.shields.io/badge/HACS-Default-41BDF5?style=flat-square)](https://hacs.xyz)
-[![HACS Action](https://img.shields.io/github/actions/workflow/status/partach/switch_port_card_pro/validate-hacs.yml?label=HACS%20Action&style=flat-square)](https://github.com/partach/switch_port_card_pro/actions)
+[![Marketplace](https://img.shields.io/badge/Marketplace-Integration-41BDF5?style=flat-square)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=partach&repository=switch_port_card_pro&category=integration)
+[![Marketplace validation](https://img.shields.io/github/actions/workflow/status/partach/switch_port_card_pro/validate-hacs.yml?label=Marketplace%20validation&style=flat-square)](https://github.com/partach/switch_port_card_pro/actions)
 [![Installs](https://img.shields.io/github/downloads/partach/switch_port_card_pro/total?color=28A745&label=Installs&style=flat-square)](https://github.com/partach/switch_port_card_pro/releases)
 [![License](https://img.shields.io/github/license/partach/switch_port_card_pro?color=ffca28&style=flat-square)](https://github.com/partach/switch_port_card_pro/blob/main/LICENSE)
-[![HACS validated](https://img.shields.io/badge/HACS-validated-41BDF5?style=flat-square)](https://github.com/hacs/integration)
 
 This Home Assistant integration shows the status of your switch ports and includes embedded SNMP integration (no need to setup SNMP seperately via configuration files).
 
@@ -47,20 +46,35 @@ The integration uses baseoids that you can configure on the fly and has default 
 - Integration (and card) configuration screen
 - Dark / Light Mode
 
+<!-- ha-marketplace:exclude-start -->
 ## Installation
-Options:
-1. Install via HACS
-   * This integration including the card <a href="https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=switch_port_card_pro"><img src="https://my.home-assistant.io/badges/hacs_repository.svg" alt="Open in HACS" width="150" height="75"></a>
-    * After HA reboot (Needed for new integrations): choose 'add integration' (in devices and services) and choose `switch_port_card_pro` in the list.
-    
-2. Install manually:
-   * The integration: In UI go to `HACS`--> `custom repositories` --> `Repo`: partach/switch_port_card_pro, `Type`: Integration
-   * Reboot
-     
-Let the install config of the integration guide you as it asks you network switch IP and SNMP community string (make sure network switch is configured for SNMP).
+Needs Home Assistant 2025.2 or newer. The card is included: there is nothing separate to install.
 
-Use the card: `Dashboard` --> `Edit` --> `Add Card` --> chose in the card list the ` switch_port_card_pro`.<br>
-Don't forget to refresh the browser for the card to be visible. Much can be fixed with browser refresh and fixing browser caching...
+### From the Marketplace (Home Assistant 2026.11 or newer)
+[![Open your Home Assistant instance and open a repository in the Marketplace.](https://my.home-assistant.io/badges/marketplace_repository.svg)](https://my.home-assistant.io/redirect/marketplace_repository/?owner=partach&repository=switch_port_card_pro&category=integration)
+
+Use the button, or go to `Settings` --> `Marketplace` and search for `Switch Port Card Pro`. Then install it. A first install needs no restart; after an update Home Assistant asks you to restart.
+
+**Coming from HACS?** The Marketplace is built into Home Assistant and replaces HACS. An installation made with HACS moves over when you update Home Assistant; you don't need to install it again.
+
+**Home Assistant older than 2026.11?** Install it [with HACS](https://my.home-assistant.io/redirect/hacs_repository/?owner=partach&repository=switch_port_card_pro&category=integration) and restart Home Assistant.
+
+### Manually
+1. Download `switch_port_card_pro_v….zip` from the [latest release](https://github.com/partach/switch_port_card_pro/releases/latest) and unpack it.
+2. Copy the folder `custom_components/switch_port_card_pro` from it to the `custom_components` folder in your Home Assistant configuration folder.
+3. Restart Home Assistant.
+
+You don't get update notifications this way.
+
+<!-- ha-marketplace:exclude-end -->
+## Setup
+Enable SNMP on your switch first, see [Preparing your network switch](#preparing-your-network-switch).
+
+[![Open your Home Assistant instance and start setting up a new integration.](https://my.home-assistant.io/badges/config_flow_start.svg)](https://my.home-assistant.io/redirect/config_flow_start/?domain=switch_port_card_pro)
+
+Use the button, or go to `Settings` --> `Devices & services` --> `Add integration` and choose `Switch Port Card Pro`. It asks for the IP address and the SNMP community string of your switch.
+
+Add the card: `Dashboard` --> `Edit` --> `Add Card` --> choose `Switch Port Card Pro` in the card list. If it isn't in the list yet, refresh the browser page.
 
 ## Preparing your network switch
 You need to enable SNMP in your switch. This is different per manufacturer, please follow the switch manual.
